@@ -5,6 +5,106 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`queryAll()` and `queryCollectionAll()` returned rows out of order.** Pages are fetched in
+  parallel and were appended as they arrived, so a slow page ended up after later ones. With
+  `maxResults`, the final cut then kept the wrong rows. Pages are now appended in server order.
+  Affects `findAllBy()`, other finders whose results span several pages (a `maxResults` above the
+  page size), and relationship loading.
+- **Failed writes were sent up to nine times, and a create could make duplicates.** Writes had two
+  retry layers, and the outer one, meant for concurrency conflicts, retried every error. It now
+  retries only concurrency conflicts: an HTTP 409 (still retried by both layers, as before) or a
+  conflict reported in `OperationResult`. Any other failure now gets up to `retries + 1` attempts
+  instead of `(retries + 1) × (concurrencyRetries + 1)`, so a write that used to succeed after more
+  failures than that now fails. With the default options, a write that fails with a 400 is sent once
+  instead of three times; a write that fails with a 429 is sent three times instead of nine; and an
+  `update()` or `delete()` that fails with a 5xx, a timeout, a network error or invalid JSON is sent
+  three times instead of nine. See *Changed* for `create()`.
+- **`Date` values were silently dropped from writes.** `create({ TargetDate: new Date() })` sent no
+  `TargetDate` (an `update()` with only dates sent no request at all), and a model constructor
+  turned a `Date` into `{}`. Models now keep dates, and repository writes send them as ISO 8601
+  strings, also inside nested objects and arrays. `getChanges()` compares two dates by time; a
+  `Date` replacing a string, such as the ISO string Rally returns, counts as a change. An invalid
+  `Date` in a value that is written makes a repository write throw `RallyValidationError`, naming
+  the field path, before any request is made (tag lookups included). `RallyClient` writes called
+  directly now reject an invalid `Date` too, naming its path in the request body, instead of sending
+  `null`, which cleared the field.
+- **Assigning a relation on a typed model threw `TypeError`.** `defect.Owner = user` failed (outside
+  strict mode it was silently ignored) because relation properties had no setter. They now accept a
+  plain reference object, a ref string (for a single relation), a saved entity, a `LazyLink` to a
+  single object, an array of these for collections, or `null` to clear a single relation. For a
+  relation that declares `isCollection`, as the built-in and generated models do, a collection only
+  takes an array and a single relation never does: the other shape throws `RallyValidationError`. A
+  nested array throws too. In a collection a string is a name (for `Tags`, a tag name), not a ref.
+  The setter does not check the type of the entity assigned. Unsaved entities are refused, in
+  collections too: to add tags by name, assign the names.
+  - A loaded entity is stored as its reference fields only (`_ref`, `_type`, `_refObjectName`,
+    `_refObjectUUID`, `ObjectID`), never with its datasource. When it has a positive `ObjectID` but
+    no `_ref`, the `_ref` is built from its model's entity type; a base `RallyEntity`, which has
+    none, is written as `{ ObjectID }`. An entity with neither, and a `LazyLink` to a collection or
+    to nothing, throw `RallyValidationError`.
+  - A single assigned entity or `LazyLink` stays readable from the property. An assigned array is
+    read back as plain references.
+  - Assigning a value that refers to what the relation already holds (`a.Owner = a.Owner`, or an
+    array with the same refs in the same order) changes nothing, and what was loaded stays readable.
+    Assigning back the committed ref is not a change either. Refs are compared as Rally refs:
+    absolute or relative, any letter case, ignoring a query string or trailing slash. A value with
+    no ref, such as `{ ObjectID: 5 }` or a tag name, is compared as given.
+- **A loaded entity stored in a field other than a relation was written whole**, including its
+  datasource and the API key, for example `defect.c_Reviewer = user` or `setCustomField('Owner',
+  user)`. Entities are now kept by reference in `_data`, snapshots and `toJSON()`, and written the
+  way a relation references them: `{ _ref }`, with the `_ref` built from the model's entity type
+  when missing, or `{ ObjectID }` for a base `RallyEntity`. An entity with neither a valid `_ref`
+  nor a positive `ObjectID` throws `RallyValidationError`. Because the entity is held by reference,
+  later changes to it are its own changes, not the holder's, and `toJSON()` and `getChanges()`
+  return that same entity. The same leak affected `create()` given an entity, which now writes the
+  entity's data, and a model constructor given an entity, which now copies that entity's data
+  instead of its internals. An entity found in the data given to a constructor is kept as is, by
+  reference; only the relation setter reduces it to its reference fields.
+- **A ref that was not exactly `/type/id` or an absolute URL was dropped from writes**, for example
+  `Owner: { _ref: '/user/2/' }`, a relative ref with a query string, or a relative ref keeping the
+  `/slm/webservice/v2.0` prefix in any letter case, at any depth of the payload. Such `_ref` values
+  are now written in canonical form (`/user/2`), keeping their letter case.
+- **`Tags` given as objects with only an `ObjectID`, or as `Tag` entities without a `_ref`, were
+  dropped or looked up by name.** They are now sent as tag references. A tag object's `_ref` is
+  written in canonical form, and each tag ref is sent once, whatever its form or letter case.
+  Strings are still tag names, even ones shaped like refs (Rally may hold tags named `/tag/36`):
+  give a tag ref as `{ _ref }`. Objects with a `Name` (also one with an empty `_ref`, which used to
+  be sent as is) and unsaved `Tag` entities with a `Name` are resolved by name. Loaded `Tag`
+  entities kept in `_data`, as `setCustomField('Tags', tags)` stores them, used to be dropped from
+  the write, which then replaced the defect's tags with only the other ones; they are now sent. A
+  saved base `RallyEntity` with no valid `_ref` is taken as a tag (`/tag/<ObjectID>`); a saved
+  entity of another type, and a `Tag` entity with neither a reference nor a name, throw
+  `RallyValidationError`.
+- `setCustomField()` and `setCustomFields()` kept returning a loaded relation from the cache after
+  replacing its value. The cache entry is now dropped.
+
+### Changed
+
+- **`create()` is no longer retried when Rally may already have applied it.** After a 5xx, a
+  timeout, a 200 with invalid JSON, a network error once the connection is open, or any other error
+  `fetch` rejects with, a create is sent once and the error is thrown: check whether the entity
+  exists before creating it again. A `was not retried` warning naming the type is logged when this
+  happens while retries were left. The error message keeps its `Retryable:` prefix, which here only
+  describes the kind of failure. A create is still retried after a 429 or 409, and when the
+  connection could not be opened: an error with code `ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN`,
+  `EHOSTUNREACH`, `ENETUNREACH` or `UND_ERR_CONNECT_TIMEOUT`, on the error `fetch` rejects with or
+  up to five levels down its `cause` chain (an `AggregateError` counts when all its errors do).
+  Node's connect timeout is 10 seconds, so with a `timeoutMs` below that a stalled connection ends
+  as a `RallyTimeoutError` and is not retried. The same rule applies to the tags `create()`,
+  `update()` and `save()` create for new tag names: when creating one fails, the tag is looked up
+  again by name, and if it is still missing the write fails with `RallyOperationError` before the
+  entity itself is sent.
+- When `fetch` itself rejects, the resulting `RallyNetworkError` or `RallyTimeoutError` now carries
+  the original error as `cause`. A custom `fetch` that rejects with one of the connect-phase codes
+  above and a message that does not mention `fetch` now produces a `RallyNetworkError` instead of
+  the raw error, and a `TypeError` of that kind is now retried.
+- A request body that cannot be serialized now fails once, before the request is queued. A body
+  whose `toJSON()` throws used to be retried like a failed request.
+
 ## [2.1.0] - 2026-10-01
 
 ### Added
@@ -244,6 +344,7 @@ repository history.
 
 - Eliminated double serialization of entity data when `save()` is called for new (un-tracked) entities: the internal `_prepareSaveData` was previously invoked twice before the HTTP create request.
 
+[Unreleased]: https://github.com/irongete/rallyorm/compare/v2.1.0...HEAD
 [2.1.0]: https://github.com/irongete/rallyorm/releases/tag/v2.1.0
 [2.0.3]: https://github.com/irongete/rallyorm/releases/tag/v2.0.3
 [2.0.2]: https://github.com/irongete/rallyorm/releases/tag/v2.0.2

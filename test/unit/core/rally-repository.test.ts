@@ -4,6 +4,13 @@ import { LazyLink } from '../../../src/core/lazy-link.js';
 import { RallyValidationError } from '../../../src/core/errors.js';
 import { RallyEntity } from '../../../src/models/base-entity.js';
 import { createMockClient } from '../../setup/test-helpers.js';
+import { RallyDataSource } from '../../../src/core/rally-datasource.js';
+import { Defect } from '../../../src/models/core/defect.js';
+import { User } from '../../../src/models/core/user.js';
+import { Tag } from '../../../src/models/core/tag.js';
+import { Task } from '../../../src/models/core/task.js';
+import { HierarchicalRequirement } from '../../../src/models/core/hierarchical-requirement.js';
+import { RelationshipLoader } from '../../../src/core/relationship-loader.js';
 import { mockDefect } from '../../setup/fixtures.js';
 import { rallyQueryParseError } from '../../setup/rally-query-grammar.js';
 
@@ -1430,14 +1437,14 @@ describe('RallyRepository', function () {
 
         it('should skip undefined items in _normalizeArrayItem', async () => {
             const repo = new RallyRepository('defect', createMockClient()) as any;
-            const result = await repo._normalizeArrayItem(undefined);
+            const result = await repo._normalizeArrayItem(undefined, { createTags: true, path: 'Items[0]' });
             expect(result).to.equal(undefined);
         });
 
         it('should normalize a nested array inside _normalizeArrayItem', async () => {
             const repo = new RallyRepository('defect', createMockClient()) as any;
             // An array inside an array: each element should be normalized
-            const result = await repo._normalizeArrayItem([{ _ref: '/user/1' }, { _ref: '/user/2' }]);
+            const result = await repo._normalizeArrayItem([{ _ref: '/user/1' }, { _ref: '/user/2' }], { createTags: true, path: 'Items[0]' });
             expect(Array.isArray(result)).to.equal(true);
             expect(result).to.have.length(2);
         });
@@ -1450,6 +1457,1184 @@ describe('RallyRepository', function () {
         it('should treat a null-only array value as an is-null match', () => {
             const repo = new RallyRepository('defect', createMockClient()) as any;
             expect(repo._buildFieldCondition('State', [null, undefined])).to.equal('(State = null)');
+        });
+    });
+});
+
+describe('RallyRepository write payload regressions', function () {
+    this.timeout(5000);
+
+    /** A datasource whose fetch records every write body and echoes a stored defect. */
+    function recordingDataSource() {
+        const bodies: any[] = [];
+        const requests: string[] = [];
+        const echo = { ObjectID: 1, _ref: '/defect/1', _type: 'Defect' };
+        const ds = new RallyDataSource({
+            apiKey: 'k',
+            logLevel: 'silent',
+            allowCreate: true,
+            allowUpdate: true,
+            readOnly: false,
+            fetch: async (url: any, init?: RequestInit) => {
+                requests.push(`${init?.method ?? 'GET'} ${new URL(String(url)).pathname}`);
+                if (init?.body) {
+                    bodies.push(JSON.parse(String(init.body)));
+                }
+                return new Response(JSON.stringify({
+                    QueryResult: { TotalResultCount: 0, Results: [] },
+                    CreateResult: { Object: echo, Errors: [], Warnings: [] },
+                    OperationResult: { Object: echo, Errors: [], Warnings: [] }
+                }), { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+        });
+        return { ds, bodies, requests };
+    }
+
+    const comparableOwner = (defect: Defect) => {
+        const ref = defect._data.Owner?._ref as string;
+        return ref.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/slm\/webservice\/[^/]+/i, '').split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase();
+    };
+
+    const loadedDefect = () => new Defect({
+        ObjectID: 1,
+        _ref: '/defect/1',
+        _type: 'Defect',
+        Name: 'Existing',
+        TargetDate: '2026-01-01T00:00:00.000Z',
+        Owner: { _ref: '/user/5', _type: 'User' }
+    });
+
+    describe('Date values', () => {
+        const date = new Date('2026-03-15T10:30:00.000Z');
+
+        it('sends a Date in create() as an ISO 8601 string', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', TargetDate: date });
+
+            expect(bodies[0].defect).to.deep.equal({ Name: 'x', TargetDate: '2026-03-15T10:30:00.000Z' });
+        });
+
+        it('keeps a Date passed to a model constructor and sends it on save()', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = new Defect({ Name: 'x', TargetDate: date });
+
+            expect(defect.TargetDate).to.be.instanceOf(Date);
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect.TargetDate).to.equal('2026-03-15T10:30:00.000Z');
+        });
+
+        it('tracks a Date assigned to a loaded entity and sends only that change', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.TargetDate = date;
+            expect(defect.getChanges()).to.have.keys('TargetDate');
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect).to.deep.equal({ TargetDate: '2026-03-15T10:30:00.000Z' });
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('sends a Date inside an array as an ISO 8601 string', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', c_ReviewDates: [date] });
+
+            expect(bodies[0].defect.c_ReviewDates).to.deep.equal(['2026-03-15T10:30:00.000Z']);
+        });
+
+        it('sends a Date nested in an object as an ISO 8601 string', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', c_Review: { at: date, by: 'Ana' } });
+
+            expect(bodies[0].defect.c_Review).to.deep.equal({ at: '2026-03-15T10:30:00.000Z', by: 'Ana' });
+        });
+
+        it('rejects an invalid Date inside a class instance before creating any tag', async () => {
+            const { ds, requests } = recordingDataSource();
+            class Review { at = new Date('bad'); }
+
+            await ds.defects.create({ Name: 'x', Tags: ['brand-new'], c_Review: new Review() }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => {
+                    expect(error).to.be.instanceOf(RallyValidationError);
+                    expect((error as Error).message).to.equal('c_Review.at is an invalid Date');
+                }
+            );
+            expect(requests).to.deep.equal([]);
+        });
+
+        it('names the full path of an invalid Date', async () => {
+            const { ds } = recordingDataSource();
+
+            for (const [payload, path] of [
+                [{ c_Dates: [date, new Date('bad')] }, 'c_Dates[1]'],
+                [{ c_Grid: [[date, new Date('bad')]] }, 'c_Grid[0][1]'],
+                [{ c_Log: [{ entries: [{ at: new Date('bad') }] }] }, 'c_Log[0].entries[0].at']
+            ] as const) {
+                await ds.defects.create({ Name: 'x', ...payload }).then(
+                    () => expect.fail('create should fail'),
+                    (error: unknown) => expect((error as Error).message).to.equal(`${path} is an invalid Date`)
+                );
+            }
+        });
+
+        it('rejects an invalid Date before creating any tag', async () => {
+            const { ds, requests } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', Tags: ['brand-new'], TargetDate: new Date('bad') }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => {
+                    expect(error).to.be.instanceOf(RallyValidationError);
+                    expect((error as Error).message).to.include('TargetDate');
+                }
+            );
+            expect(requests).to.deep.equal([]);
+        });
+
+        it('rejects an invalid Date instead of sending or dropping it', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', TargetDate: new Date('not a date') }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect(error).to.be.instanceOf(RallyValidationError)
+            );
+            expect(bodies).to.have.length(0);
+        });
+    });
+
+    describe('assigning relations on a typed model', () => {
+        it('accepts a plain reference and sends it on save()', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Owner = { _ref: '/user/9' };
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/9' } });
+        });
+
+        it('accepts a loaded entity, keeps it readable and stores only its reference', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+            const user = new User(
+                { ObjectID: 9, _ref: '/user/9', _type: 'User', DisplayName: 'Ana' },
+                { dataSource: ds }
+            );
+
+            defect.Owner = user;
+
+            expect(defect.Owner).to.equal(user);
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 9, _ref: '/user/9', _type: 'User' });
+            await ds.defects.save(defect);
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/9' } });
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('accepts a LazyLink taken from another entity', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+            const other = new Defect(
+                { ObjectID: 2, _ref: '/defect/2', Owner: { _ref: '/user/9', _refObjectName: 'Ana' } },
+                { dataSource: ds }
+            );
+            const link = other.Owner;
+            expect(link).to.be.instanceOf(LazyLink);
+
+            defect.Owner = link;
+
+            expect(defect.Owner).to.equal(link);
+            await ds.defects.save(defect);
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/9' } });
+        });
+
+        it('records null assigned to a relation that had no value', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1' });
+
+            defect.Owner = null;
+
+            expect(defect.getChanges()).to.deep.equal({ Owner: null });
+        });
+
+        it('sends a tag object with an empty _ref as given, as before', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.update(1, { Tags: [{ _ref: '' }] });
+
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '' }] });
+        });
+
+        it('accepts either shape for a relation that does not declare isCollection', () => {
+            class Loose extends RallyEntity {
+                static override relations = {
+                    Owner: { type: 'belongsTo', entity: 'User', foreignKey: 'Owner' },
+                    Items: { type: 'hasMany', entity: 'Task', foreignKey: 'Items' }
+                };
+            }
+            const entity = new Loose({ ObjectID: 1 });
+
+            entity.Owner = [{ _ref: '/user/5' }];
+            entity.Items = { _ref: '/task/1' };
+
+            expect(entity._data.Owner).to.deep.equal([{ _ref: '/user/5' }]);
+            expect(entity._data.Items).to.deep.equal({ _ref: '/task/1' });
+        });
+
+        it('compares a ref string as a ref for a relation that does not declare isCollection', () => {
+            class Loose extends RallyEntity {
+                static override relations = {
+                    Owner: { type: 'belongsTo', entity: 'User', foreignKey: 'Owner' }
+                };
+            }
+            const entity = new Loose({ ObjectID: 1, Owner: { _ref: '/user/5' } });
+
+            entity.Owner = '/user/5';
+
+            expect(entity.getChanges()).to.deep.equal({});
+            expect(entity._data.Owner).to.deep.equal({ _ref: '/user/5' });
+        });
+
+        it('keeps the loaded link readable after the same ref is assigned as a string or object', () => {
+            const { ds } = recordingDataSource();
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Owner: { _ref: '/user/5' } }, { dataSource: ds });
+
+            defect.Owner = '/user/5';
+            expect(defect.Owner).to.be.instanceOf(LazyLink);
+
+            defect.Owner = { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/user/5' };
+            expect(defect.Owner).to.be.instanceOf(LazyLink);
+        });
+
+        it('refuses an array of unsaved Tag entities replacing another', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [new Tag({ Name: 'a' })] });
+
+            expect(() => { defect.Tags = [new Tag({ Name: 'b' })]; }).to.throw(RallyValidationError, 'unsaved entity');
+        });
+
+        it('builds the _ref of a custom model from its entityType in canonical lower case', () => {
+            class Upper extends RallyEntity {
+                static override entityType = 'Defect';
+            }
+            const defect = loadedDefect();
+
+            defect.Owner = new Upper({ ObjectID: 4 });
+
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 4, _ref: '/defect/4' });
+        });
+
+        it('refuses the wrong shape for a collection or a single relation', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [] });
+
+            for (const value of ['', null, new Tag({ ObjectID: 3 }), { _ref: '/tag/3' }]) {
+                expect(() => { defect.Tags = value as any; }, String(value)).to.throw(RallyValidationError, 'Tags is a collection');
+            }
+            expect(() => { defect.Owner = [new User({ ObjectID: 5 })]; }).to.throw(RallyValidationError, 'Owner holds a single object');
+            expect(defect.getChanges()).to.deep.equal({});
+
+            defect.Tags = [];
+            defect.Tags = [{ _ref: '/tag/3' }];
+            expect(defect.getChanges()).to.deep.equal({ Tags: [{ _ref: '/tag/3' }] });
+        });
+
+        it('keeps a loaded entity readable when a link to the same object is assigned', () => {
+            const defect = loadedDefect();
+            const loaded = new User({ ObjectID: 5, _ref: '/user/5', _type: 'User', DisplayName: 'Ana' });
+            defect._relationCache.set('Owner', loaded); // as eager loading does
+
+            defect.Owner = new LazyLink({ _ref: '/user/5' }, null);
+
+            expect(defect.Owner).to.equal(loaded);
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('stores an assigned LazyLink with its _ref as given', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new LazyLink({ _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/user/9' }, null);
+
+            expect(defect._data.Owner).to.deep.equal({ _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/user/9' });
+        });
+
+        it('keeps the letter case of a ref and builds refs in lower case', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const story = new HierarchicalRequirement({ ObjectID: 6 });
+
+            await ds.defects.update(1, { Requirement: { _ref: '/HierarchicalRequirement/5/' }, c_Story: story });
+
+            expect(bodies[0].defect).to.deep.equal({
+                Requirement: { _ref: '/HierarchicalRequirement/5' },
+                c_Story: { _ref: '/hierarchicalrequirement/6' }
+            });
+        });
+
+        it('names the field path of an unsaved entity and of a bad LazyLink', async () => {
+            const { ds } = recordingDataSource();
+            const defect = loadedDefect();
+
+            await ds.defects.create({ Name: 'x', c_Info: { Owner: new User({ DisplayName: 'n' }) } }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect((error as Error).message).to.equal('c_Info.Owner is an unsaved entity: it has no valid _ref or ObjectID')
+            );
+            expect(() => { defect.Owner = new User({}); }).to.throw('Owner is an unsaved entity: it has no valid _ref or ObjectID');
+            expect(() => { defect.Owner = new LazyLink({ _ref: '/defect/1/Tasks' }, null); }).to.throw('is a collection');
+            expect(() => { defect.Owner = new LazyLink({ _ref: 'garbage' }, null); }).to.throw('is not a Rally object ref');
+        });
+
+        it('clears a relation with null', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Owner = null;
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect).to.deep.equal({ Owner: null });
+        });
+
+        it('accepts an array of loaded entities for a collection relation', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+            const tag = new Tag({ ObjectID: 3, _ref: '/tag/3', _type: 'Tag', Name: 'ui' }, { dataSource: ds });
+
+            defect.Tags = [tag];
+
+            expect(defect._data.Tags).to.deep.equal([{ ObjectID: 3, _ref: '/tag/3', _type: 'Tag' }]);
+            await ds.defects.save(defect);
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/3' }] });
+        });
+
+        it('lets a later relationship load replace an assigned entity', () => {
+            const defect = loadedDefect();
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9', _type: 'User' });
+            const loader = new RelationshipLoader(createMockClient() as any) as any;
+
+            loader._setRelationshipValue(defect, 'Owner', { _ref: '/user/11', _type: 'User' });
+
+            expect(defect.Owner._ref).to.equal('/user/11');
+        });
+
+        it('does not mark a relation changed when it is reassigned the same reference', () => {
+            const { ds } = recordingDataSource();
+            const defect = new Defect(
+                { ObjectID: 1, _ref: '/defect/1', Owner: { _ref: '/user/5' } },
+                { dataSource: ds }
+            );
+
+            const owner = defect.Owner;
+            defect.Owner = owner;
+            expect(defect.getChanges()).to.deep.equal({});
+
+            defect.Owner = { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/User/5' };
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('references a loaded entity that has an ObjectID but no _ref', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Owner = new User({ ObjectID: 9, DisplayName: 'Ana' });
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/9' } });
+        });
+
+        it('sends tags given as entities or objects with only an ObjectID', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Tags = [new Tag({ ObjectID: 3, Name: 'ui' })];
+            await ds.defects.save(defect);
+            await ds.defects.update(1, { Tags: [{ ObjectID: 4 }] });
+
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/3' }] });
+            expect(bodies[1].defect).to.deep.equal({ Tags: [{ _ref: '/tag/4' }] });
+        });
+
+        it('is not a change when the committed reference is assigned back', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = { _ref: '/user/9' };
+            defect.Owner = 'https://rally1.rallydev.com/slm/webservice/v2.0/User/5';
+            expect(defect.getChanges()).to.deep.equal({});
+
+            defect.Owner = { _ref: '/user/9' };
+            defect.Owner = new User({ ObjectID: 5, _ref: '/user/5', _type: 'User' });
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('is not a change when a string ref equal to the current one is assigned', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = '/user/5';
+
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('keeps eager-loaded collection entities when the same array is reassigned', () => {
+            const defect = loadedDefect();
+            const task = new Task({ ObjectID: 4, _ref: '/task/4', _type: 'Task' });
+            const loader = new RelationshipLoader(createMockClient() as any) as any;
+            loader._setRelationshipValue(defect, 'Tasks', [task]);
+
+            const tasks = defect.Tasks;
+            defect.Tasks = tasks;
+
+            expect(defect.Tasks?.[0]).to.equal(task);
+        });
+
+        it('stores no undefined keys for an assigned LazyLink', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new LazyLink({ _ref: '/user/9' }, null);
+
+            expect(defect._data.Owner).to.deep.equal({ _ref: '/user/9' });
+        });
+
+        it('builds the _ref of an entity whose _ref is null', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new User({ ObjectID: 9, _ref: null } as any);
+
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 9, _ref: '/user/9' });
+        });
+
+        it('refuses an entity whose ObjectID is null or empty and has no _ref', () => {
+            const defect = loadedDefect();
+
+            expect(() => { defect.Owner = new User({ ObjectID: null } as any); }).to.throw(RallyValidationError);
+            expect(() => { defect.Owner = new User({ ObjectID: '' }); }).to.throw(RallyValidationError);
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('drops the cached entity when the relation is replaced through setCustomField', () => {
+            const defect = loadedDefect();
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9' });
+
+            defect.setCustomField('Owner', { _ref: '/user/8' });
+
+            expect(defect.Owner._ref).to.equal('/user/8');
+        });
+
+        it('drops the cached entity when the relation is replaced through setCustomFields', () => {
+            const defect = loadedDefect();
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9' });
+
+            defect.setCustomFields({ Owner: { _ref: '/user/8' } });
+
+            expect(defect.Owner._ref).to.equal('/user/8');
+        });
+
+        it('keeps hydrated collection entities when the same array is reassigned', () => {
+            const repo = new RallyRepository('defect', createMockClient(), Defect as any, { tag: Tag } as any) as any;
+            const defect = new Defect({
+                ObjectID: 1,
+                _ref: '/defect/1',
+                Tags: [{ ObjectID: 3, _ref: '/tag/3', _type: 'Tag', Name: 'ui' }]
+            });
+            repo._hydrateEntityRelations(defect, { Tags: { children: {} } });
+            const tags = defect.Tags as any[];
+            expect(tags[0]).to.be.instanceOf(RallyEntity);
+
+            defect.Tags = tags;
+
+            expect(defect.Tags?.[0]).to.equal(tags[0]);
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('treats equivalent forms of the same ref as no change', () => {
+            const { ds } = recordingDataSource();
+            const defect = new Defect({
+                ObjectID: 1,
+                _ref: '/defect/1',
+                Owner: { _ref: '/user/5' },
+                Tasks: { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/Defect/1/Tasks', Count: 2 }
+            }, { dataSource: ds });
+
+            const tasks = defect.Tasks;
+            defect.Tasks = tasks;
+            expect(defect.getChanges()).to.deep.equal({});
+
+            // Each form is checked on its own: assigning one that is not recognised would be
+            // hidden by a later one restoring the committed ref.
+            for (const form of [
+                '/user/5/?fetch=true',
+                '/user/5/',
+                '/slm/webservice/v2.0/User/5',
+                'https://rally1.rallydev.com/SLM/WEBSERVICE/V2.0/USER/5',
+                { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/user/5?fetch=Name' }
+            ]) {
+                defect.Owner = form;
+                expect(defect.getChanges(), JSON.stringify(form)).to.deep.equal({});
+                expect(defect._data.Owner).to.deep.equal({ _ref: '/user/5' });
+            }
+        });
+
+        it('treats the same refs in a different order as a change', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [{ _ref: '/tag/1' }, { _ref: '/tag/2' }] });
+
+            defect.Tags = [{ _ref: '/tag/2' }, { _ref: '/tag/1' }];
+
+            expect(defect.getChanges()).to.have.keys('Tags');
+        });
+
+        it('returns an entity assigned over a plain reference to the same object', () => {
+            const defect = loadedDefect();
+            const user = new User({ ObjectID: 9, _ref: '/user/9', _type: 'User' });
+            defect.Owner = { _ref: '/user/9' };
+
+            defect.Owner = user;
+
+            expect(defect.Owner).to.equal(user);
+        });
+
+        it('treats a same-length array with one different ref as a change', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [{ _ref: '/tag/1' }, { _ref: '/tag/2' }] });
+
+            defect.Tags = [{ _ref: '/tag/1' }, { _ref: '/tag/3' }];
+
+            expect(defect.getChanges()).to.deep.equal({ Tags: [{ _ref: '/tag/1' }, { _ref: '/tag/3' }] });
+        });
+
+        it('is not a change when the committed ref comes back as an entity without _ref', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Owner: '/user/5' });
+
+            defect.Owner = { _ref: '/user/9' };
+            defect.Owner = new User({ ObjectID: 5 });
+
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('is not a change when an entity without _ref held by the relation is reassigned', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Owner: new User({ ObjectID: 5 }) });
+
+            const owner = defect.Owner;
+            defect.Owner = owner;
+
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('accepts an entity whose _ref has a trailing slash', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9/' });
+
+            expect(defect._data.Owner._ref).to.equal('/user/9/');
+        });
+
+        it('keeps only the ObjectID of a custom model whose type cannot form a ref', async () => {
+            class MyType extends RallyEntity {
+                static override entityType = 'my_type';
+            }
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', c_Link: new MyType({ ObjectID: 5 }) });
+            const defect = loadedDefect();
+            defect.Owner = new MyType({ ObjectID: 5 });
+
+            expect(bodies[0].defect).to.deep.equal({ Name: 'x', c_Link: { ObjectID: 5 } });
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 5 });
+        });
+
+        it('names the array position of an unsaved entity assigned to a collection', () => {
+            const defect = loadedDefect();
+
+            expect(() => { defect.Tags = [new Tag({ ObjectID: 3 }), new Tag({})]; }).to.throw(RallyValidationError, 'Tags[1]');
+        });
+
+        it('stops returning an assigned entity once a different plain reference replaces it', () => {
+            const defect = loadedDefect();
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9', _type: 'User' });
+
+            defect.Owner = { _ref: '/user/8' };
+
+            expect(defect.Owner).to.deep.equal({ _ref: '/user/8' });
+        });
+
+        it('copies an assigned LazyLink, so later changes to the link do not reach the entity', () => {
+            const defect = loadedDefect();
+            const link = new LazyLink({ _ref: '/user/9', Profile: { Title: 'Dev' } }, null);
+
+            defect.Owner = link;
+            link.Profile.Title = 'Changed';
+
+            expect(defect._data.Owner).to.deep.equal({ _ref: '/user/9', Profile: { Title: 'Dev' } });
+        });
+
+        it('builds the _ref of an entity whose _ref is not a Rally ref', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new User({ ObjectID: 9, _ref: 'not-a-ref' } as any);
+
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 9, _ref: '/user/9' });
+        });
+
+        it('writes tag refs given as objects as references', async () => {
+            const { ds, bodies, requests } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Tags = [{ _ref: '/tag/3' }, { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/tag/4' }];
+            await ds.defects.save(defect);
+
+            expect(requests.filter(request => request.toLowerCase().includes('/tag'))).to.deep.equal([]);
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/3' }, { _ref: '/tag/4' }] });
+        });
+
+        it('treats a tag string shaped like a ref as a name in the setter too', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [{ _ref: '/tag/3' }] });
+
+            defect.Tags = ['https://example.org/tag/3'];
+
+            expect(defect.getChanges()).to.deep.equal({ Tags: ['https://example.org/tag/3'] });
+        });
+
+        it('refuses a nested array in a collection', () => {
+            const defect = loadedDefect();
+
+            expect(() => { defect.Tags = [[new Tag({ ObjectID: 3 })]] as any; }).to.throw(RallyValidationError, 'Tags[0] is an array');
+        });
+
+        it('sends each tag once whatever the form it is given in', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.update(1, { Tags: [
+                { _ref: '/Tag/3' },
+                { _ref: '/tag/3' },
+                { ObjectID: 3 },
+                new Tag({ ObjectID: 3 }),
+                { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/tag/3' },
+                { _ref: '', ObjectID: 4 }
+            ] });
+
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/Tag/3' }, { _ref: '/tag/4' }] });
+        });
+
+        it('writes refs with a trailing slash or query string in canonical form', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+
+            defect.Owner = { _ref: '/user/2/' };
+            await ds.defects.save(defect);
+            await ds.defects.update(1, { Tags: [{ _ref: '/tag/3/' }, { _ref: '/tag/4?fetch=Name' }] });
+
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/2' } });
+            expect(bodies[1].defect).to.deep.equal({ Tags: [{ _ref: '/tag/3' }, { _ref: '/tag/4' }] });
+        });
+
+        it('writes an entity in a custom field exactly as a relation would reference it', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            const viaRelation = loadedDefect();
+            viaRelation.Owner = new User({ ObjectID: 2 });
+            await ds.defects.save(viaRelation);
+            expect(bodies.shift().defect).to.deep.equal({ Owner: { _ref: '/user/2' } });
+
+            await ds.defects.create({
+                Name: 'x',
+                c_Reviewer: new User({ ObjectID: 2 }),
+                c_Backup: new User({ ObjectID: 3, _ref: '/user/3/Tasks' } as any)
+            });
+
+            expect(bodies[0].defect).to.deep.equal({
+                Name: 'x',
+                c_Reviewer: { _ref: '/user/2' },
+                c_Backup: { _ref: '/user/3' }
+            });
+            await ds.defects.create({ Name: 'x', c_Reviewer: new User({ ObjectID: 'abc' } as any) }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect(error).to.be.instanceOf(RallyValidationError)
+            );
+        });
+
+        it('writes Tag entities by reference when saved and by name when not', async () => {
+            const tagQueries: string[] = [];
+            const bodies: any[] = [];
+            const ds = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowUpdate: true,
+                readOnly: false,
+                fetch: async (url: any, init?: RequestInit) => {
+                    const parsed = new URL(String(url));
+                    if (init?.body) {
+                        bodies.push(JSON.parse(String(init.body)));
+                    }
+                    if (parsed.pathname.toLowerCase().endsWith('/tag')) {
+                        tagQueries.push(parsed.searchParams.get('query') ?? '');
+                        return new Response(JSON.stringify({
+                            QueryResult: { TotalResultCount: 1, Results: [{ ObjectID: 7, _ref: '/tag/7', Name: '/tag/9' }] }
+                        }), { status: 200 });
+                    }
+                    return new Response(JSON.stringify({
+                        OperationResult: { Object: { ObjectID: 1, _ref: '/defect/1' }, Errors: [], Warnings: [] }
+                    }), { status: 200 });
+                }
+            });
+
+            await ds.defects.update(1, { Tags: [new Tag({ ObjectID: 3, Name: 'ui' }), new Tag({ Name: '/tag/9' })] });
+
+            expect(tagQueries).to.have.length(1);
+            expect(tagQueries[0]).to.include('"/tag/9"');
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/3' }, { _ref: '/tag/7' }] });
+            await ds.defects.update(1, { Tags: [new Tag({})] }).then(
+                () => expect.fail('update should fail'),
+                (error: unknown) => expect((error as Error).message).to.include('Tags[0]')
+            );
+        });
+
+        it('resolves a tag object whose Name looks like a ref by name', async () => {
+            const tagQueries: string[] = [];
+            const bodies: any[] = [];
+            const ds = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowUpdate: true,
+                readOnly: false,
+                fetch: async (url: any, init?: RequestInit) => {
+                    const parsed = new URL(String(url));
+                    if (init?.body) {
+                        bodies.push(JSON.parse(String(init.body)));
+                    }
+                    if (parsed.pathname.toLowerCase().endsWith('/tag')) {
+                        tagQueries.push(parsed.searchParams.get('query') ?? '');
+                        return new Response(JSON.stringify({
+                            QueryResult: { TotalResultCount: 1, Results: [{ ObjectID: 8, _ref: '/tag/8', Name: '/tag/3' }] }
+                        }), { status: 200 });
+                    }
+                    return new Response(JSON.stringify({
+                        OperationResult: { Object: { ObjectID: 1, _ref: '/defect/1' }, Errors: [], Warnings: [] }
+                    }), { status: 200 });
+                }
+            });
+
+            await ds.defects.update(1, { Tags: [{ Name: '/tag/3' }] });
+
+            expect(tagQueries[0]).to.include('"/tag/3"');
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/8' }] });
+        });
+
+        it('copies, not shares, the data of an entity given to a model constructor', () => {
+            const source = loadedDefect();
+
+            const copy = new Defect(source);
+            copy.Name = 'Changed';
+
+            expect(source.Name).to.equal('Existing');
+            expect(source.getChanges()).to.deep.equal({});
+            expect(copy._data).to.not.equal(source._data);
+        });
+
+        it('creates from an entity using its data only, without its datasource', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const draft = new Defect({ Name: 'Draft', Owner: { _ref: '/user/5' } }, { dataSource: ds });
+
+            await ds.defects.create(draft);
+
+            expect(bodies[0].defect).to.deep.equal({ Name: 'Draft', Owner: { _ref: '/user/5' } });
+        });
+
+        it('keeps every string in Tags as a tag name, as before, even one shaped like a ref', async () => {
+            const { ds } = recordingDataSource();
+            const repo = ds.defects as any;
+
+            const normalized = await repo._normalizeTags(
+                [
+                    'https://docs.example.com/tag/5',
+                    '/tag/8',
+                    'https://rally1.rallydev.com/slm/webservice/v2.0/tag/9',
+                    null,
+                    3
+                ],
+                { createTags: false, path: 'Tags' }
+            );
+
+            expect(normalized).to.deep.equal([
+                { Name: 'https://docs.example.com/tag/5' },
+                { Name: '/tag/8' },
+                { Name: 'https://rally1.rallydev.com/slm/webservice/v2.0/tag/9' }
+            ]);
+        });
+
+        it('sends a tag object with a _ref by its ref alone, without looking up its Name', async () => {
+            const { ds, bodies, requests } = recordingDataSource();
+
+            await ds.defects.update(1, { Tags: [{ _ref: '/tag/5', Name: 'urgent' }, { _ref: 'https://rally1.rallydev.com/slm/webservice/v2.0/tag/abc' }] });
+
+            expect(requests.filter(request => request.toLowerCase().includes('/tag'))).to.deep.equal([]);
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/5' }, { _ref: '/tag/abc' }] });
+        });
+
+        it('treats a ref-like string whose type is not a Rally type pattern as a tag name', async () => {
+            const { ds } = recordingDataSource();
+            const repo = ds.defects as any;
+
+            const normalized = await repo._normalizeTags(['/my-tag/5'], { createTags: false, path: 'Tags' });
+
+            expect(normalized).to.deep.equal([{ Name: '/my-tag/5' }]);
+        });
+
+        it('resolves an unsaved Tag entity named through lowercase name, and refuses saved non-tag entities', async () => {
+            const { ds } = recordingDataSource();
+            const repo = ds.defects as any;
+
+            expect(await repo._normalizeTags([new Tag({ name: 'urgent' } as any)], { createTags: false, path: 'Tags' }))
+                .to.deep.equal([{ Name: 'urgent' }]);
+            await repo._normalizeTags([new Tag({ ObjectID: 3 }), new User({ ObjectID: 5 })], { createTags: false, path: 'Tags' }).then(
+                () => expect.fail('should throw'),
+                (error: unknown) => expect((error as Error).message).to.equal('Tags[1] is a ref to /user/5, not to a tag')
+            );
+        });
+
+        it('keeps strings shaped like refs to other types as tag names, as before', async () => {
+            const { ds } = recordingDataSource();
+            const repo = ds.defects as any;
+
+            const normalized = await repo._normalizeTags([
+                '/2024/1',
+                '/user/5',
+                '/defect/1/Tags',
+                'see http://x.test/slm/webservice/v2.0/tag/701',
+                '//example.com/tag/5'
+            ], { createTags: false, path: 'Tags' });
+
+            expect(normalized).to.deep.equal([
+                { Name: '/2024/1' },
+                { Name: '/user/5' },
+                { Name: '/defect/1/Tags' },
+                { Name: 'see http://x.test/slm/webservice/v2.0/tag/701' },
+                { Name: '//example.com/tag/5' }
+            ]);
+        });
+
+        it('normalizes every kind of Tags item', async () => {
+            const { ds } = recordingDataSource();
+            const repo = ds.defects as any;
+
+            const normalized = await repo._normalizeTags([
+                new Tag({ _ref: '/tag/3', Name: 'saved by ref' }),
+                new Tag({ _ref: '/tag/6/', Name: 'saved, odd ref' }),
+                new RallyEntity({ ObjectID: 4 }),
+                { _ref: 'garbage' },
+                { _ref: 'junk' },
+                { Name: 5 }
+            ], { createTags: false, path: 'Tags' });
+
+            expect(normalized).to.deep.equal([
+                { _ref: '/tag/3' },
+                { _ref: '/tag/6' },
+                { _ref: '/tag/4' },
+                { _ref: 'garbage' },
+                { _ref: 'junk' },
+                { Name: '5' }
+            ]);
+            expect(await repo._normalizeTags([new Tag({ Name: 5 } as any)], { createTags: false, path: 'Tags' }))
+                .to.deep.equal([{ Name: '5' }]);
+            for (const unsaved of [new Tag({ Name: '' })]) {
+                await repo._normalizeTags([unsaved], { createTags: false, path: 'Tags' }).then(
+                    () => expect.fail('should throw'),
+                    (error: unknown) => expect(error).to.be.instanceOf(RallyValidationError)
+                );
+            }
+        });
+
+        it('resolves tags nested in a field when the payload is valid', async () => {
+            const tagCreates: unknown[] = [];
+            const bodies: any[] = [];
+            const ds = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowCreate: true,
+                readOnly: false,
+                fetch: async (url: any, init?: RequestInit) => {
+                    const path = new URL(String(url)).pathname.toLowerCase();
+                    if (path.endsWith('/tag')) {
+                        return new Response(JSON.stringify({ QueryResult: { TotalResultCount: 0, Results: [] } }), { status: 200 });
+                    }
+                    if (path.includes('/tag/create')) {
+                        tagCreates.push(JSON.parse(String(init?.body)));
+                        return new Response(JSON.stringify({ CreateResult: { Object: { ObjectID: 60, _ref: '/tag/60', Name: 'brand-new' }, Errors: [], Warnings: [] } }), { status: 200 });
+                    }
+                    bodies.push(JSON.parse(String(init?.body)));
+                    return new Response(JSON.stringify({ CreateResult: { Object: { ObjectID: 1, _ref: '/defect/1' }, Errors: [], Warnings: [] } }), { status: 200 });
+                }
+            });
+
+            await ds.defects.create({ Name: 'x', c_Meta: { Tags: ['brand-new'] }, c_When: new Date(0) });
+
+            expect(tagCreates).to.have.length(1);
+            expect(bodies[0].defect.c_Meta).to.deep.equal({ Tags: [{ _ref: '/tag/60' }] });
+        });
+
+        it('rejects an invalid Date before resolving tags nested in a field', async () => {
+            const { ds, requests } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', c_Meta: { Tags: ['brand-new'] }, c_When: new Date('bad') }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect(error).to.be.instanceOf(RallyValidationError)
+            );
+            expect(requests).to.deep.equal([]);
+        });
+
+        it('normalizes Tags under any letter case of the key, and keeps a ref and a name resolving to another tag', async () => {
+            const tagQueries: string[] = [];
+            const bodies: any[] = [];
+            const ds = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowUpdate: true,
+                readOnly: false,
+                fetch: async (url: any, init?: RequestInit) => {
+                    const parsed = new URL(String(url));
+                    if (init?.body) {
+                        bodies.push(JSON.parse(String(init.body)));
+                    }
+                    if (parsed.pathname.toLowerCase().endsWith('/tag')) {
+                        tagQueries.push(parsed.searchParams.get('query') ?? '');
+                        return new Response(JSON.stringify({
+                            QueryResult: { TotalResultCount: 1, Results: [{ ObjectID: 8, _ref: '/tag/8', Name: '/tag/3' }] }
+                        }), { status: 200 });
+                    }
+                    return new Response(JSON.stringify({
+                        OperationResult: { Object: { ObjectID: 1, _ref: '/defect/1' }, Errors: [], Warnings: [] }
+                    }), { status: 200 });
+                }
+            });
+
+            await ds.defects.update(1, { tags: [{ _ref: '/tag/3' }, { Name: '/tag/3' }] });
+
+            expect(bodies[0].defect).to.deep.equal({ tags: [{ _ref: '/tag/3' }, { _ref: '/tag/8' }] });
+        });
+
+        it('still drops a relation given a collection ref', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.update(1, { Name: 'x', Owner: { _ref: '/user/2/Tasks' } });
+
+            expect(bodies[0].defect).to.deep.equal({ Name: 'x' });
+        });
+
+        it('reads each payload value once, even with tags to resolve', async () => {
+            let reads = 0;
+            const review = { get at() { reads += 1; return new Date('2026-03-15T00:00:00.000Z'); } };
+
+            const tagId = { value: 0 };
+            const resolving = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowCreate: true,
+                readOnly: false,
+                fetch: async (url: any) => {
+                    const path = new URL(String(url)).pathname.toLowerCase();
+                    if (path.endsWith('/tag')) {
+                        return new Response(JSON.stringify({ QueryResult: { TotalResultCount: 0, Results: [] } }), { status: 200 });
+                    }
+                    const created = path.includes('/tag/')
+                        ? { ObjectID: (tagId.value = 50), _ref: '/tag/50', Name: 'brand-new' }
+                        : { ObjectID: 1, _ref: '/defect/1' };
+                    return new Response(JSON.stringify({ CreateResult: { Object: created, Errors: [], Warnings: [] } }), { status: 200 });
+                }
+            });
+            await resolving.defects.create({ Name: 'x', Tags: ['brand-new'], c_Review: review });
+
+            expect(tagId.value).to.equal(50);
+            expect(reads).to.equal(1);
+        });
+
+        it('treats a tag name differing only in case as a change', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: ['ui'] });
+
+            defect.Tags = ['UI'];
+
+            expect(defect.getChanges()).to.deep.equal({ Tags: ['UI'] });
+        });
+
+        it('refuses an entity whose ObjectID is not a positive integer and has no _ref', () => {
+            const defect = loadedDefect();
+
+            for (const ObjectID of ['abc', 0, -1, 1.5, '0', '007']) {
+                expect(() => { defect.Owner = new User({ ObjectID } as any); }, String(ObjectID)).to.throw(RallyValidationError);
+            }
+            defect.Owner = new User({ ObjectID: '9' } as any);
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: '9', _ref: '/user/9' });
+        });
+
+        it('stores every reference field of an assigned entity, and only those', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new User({
+                ObjectID: 9,
+                _ref: '/user/9',
+                _type: 'User',
+                _refObjectName: 'Ana',
+                _refObjectUUID: 'uuid-9',
+                DisplayName: 'Ana',
+                EmailAddress: ''
+            } as any);
+            expect(defect._data.Owner).to.deep.equal({
+                ObjectID: 9, _ref: '/user/9', _type: 'User', _refObjectName: 'Ana', _refObjectUUID: 'uuid-9'
+            });
+
+            defect.Owner = new User({ ObjectID: 8, _ref: '/user/8', _refObjectName: '', _type: null } as any);
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 8, _ref: '/user/8' });
+        });
+
+        it('keeps only the ObjectID of a base entity whose _ref is not a Rally ref', () => {
+            const defect = loadedDefect();
+
+            defect.Owner = new RallyEntity({ ObjectID: 9, _ref: 'not-a-ref' });
+
+            expect(defect._data.Owner).to.deep.equal({ ObjectID: 9 });
+        });
+
+        it('leaves the stored reference as it is when an entity for the same object is assigned', () => {
+            const defect = loadedDefect();
+            defect.Owner = { _ref: '/user/9' };
+
+            defect.Owner = new User({ ObjectID: 9, _ref: '/user/9', _type: 'User' });
+            expect(defect._data.Owner).to.deep.equal({ _ref: '/user/9' });
+
+            // An entity without _ref only matches once its reference is built.
+            defect.Owner = new User({ ObjectID: 9 });
+            expect(defect._data.Owner).to.deep.equal({ _ref: '/user/9' });
+        });
+
+        it('accepts a LazyLink whose ref has a trailing slash, query string or WSAPI prefix', () => {
+            const defect = loadedDefect();
+
+            for (const ref of ['/user/9/', '/user/9?fetch=Name', 'https://rally1.rallydev.com/SLM/WEBSERVICE/v2.0/user/9']) {
+                defect.Owner = new LazyLink({ _ref: ref }, null);
+                expect(comparableOwner(defect), ref).to.equal('/user/9');
+            }
+            expect(() => { defect.Owner = new LazyLink({ _ref: 'garbage' }, null); }).to.throw(RallyValidationError, 'not a Rally object ref');
+        });
+
+        it('restores a copy of the committed reference, so later in-place edits are still seen', () => {
+            const defect = loadedDefect();
+            defect.Owner = { _ref: '/user/9' };
+            defect.Owner = { _ref: '/user/5' };
+
+            defect._data.Owner._refObjectName = 'Edited';
+
+            expect(defect.getChanges()).to.have.keys('Owner');
+            expect(defect._originalSnapshot.Owner).to.deep.equal({ _ref: '/user/5', _type: 'User' });
+        });
+
+        it('treats a longer array that starts with the current refs as a change', () => {
+            const defect = new Defect({ ObjectID: 1, _ref: '/defect/1', Tags: [{ _ref: '/tag/1' }] });
+
+            defect.Tags = [{ _ref: '/tag/1' }, { _ref: '/tag/2' }];
+
+            expect(defect.getChanges()).to.deep.equal({ Tags: [{ _ref: '/tag/1' }, { _ref: '/tag/2' }] });
+        });
+
+        it('writes entities inside arrays by reference and refuses unsaved ones', async () => {
+            const { ds, bodies, requests } = recordingDataSource();
+            const saved = new User({ ObjectID: 9, _ref: '/user/9' }, { dataSource: ds });
+
+            await ds.defects.create({ Name: 'x', c_Reviewers: [saved, { _ref: '/user/8' }, new Defect({ ObjectID: 7 })] });
+            expect(bodies[0].defect).to.deep.equal({
+                Name: 'x',
+                c_Reviewers: [{ _ref: '/user/9' }, { _ref: '/user/8' }, { _ref: '/defect/7' }]
+            });
+
+            await ds.defects.create({ Name: 'x', c_Reviewers: [new User({ DisplayName: 'n' }, { dataSource: ds })] }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect((error as Error).message).to.include('c_Reviewers[0]')
+            );
+            expect(requests).to.have.length(1);
+        });
+
+        it('still resolves a tag given with both a Name and an ObjectID by name', async () => {
+            const bodies: any[] = [];
+            const tagQueries: string[] = [];
+            const ds = new RallyDataSource({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowUpdate: true,
+                readOnly: false,
+                fetch: async (url: any, init?: RequestInit) => {
+                    const parsed = new URL(String(url));
+                    if (init?.body) {
+                        bodies.push(JSON.parse(String(init.body)));
+                    }
+                    if (parsed.pathname.toLowerCase().endsWith('/tag')) {
+                        tagQueries.push(parsed.searchParams.get('query') ?? '');
+                        return new Response(JSON.stringify({
+                            QueryResult: { TotalResultCount: 1, Results: [{ ObjectID: 7, _ref: '/tag/7', Name: 'ui' }] }
+                        }), { status: 200 });
+                    }
+                    return new Response(JSON.stringify({
+                        OperationResult: { Object: { ObjectID: 1, _ref: '/defect/1' }, Errors: [], Warnings: [] }
+                    }), { status: 200 });
+                }
+            });
+
+            await ds.defects.update(1, { Tags: [{ ObjectID: 3, Name: 'ui' }] });
+
+            expect(tagQueries.join(' ')).to.include('"ui"');
+            expect(bodies[0].defect).to.deep.equal({ Tags: [{ _ref: '/tag/7' }] });
+        });
+
+        it('does not turn an invalid tag ObjectID into a reference', async () => {
+            const { ds, bodies } = recordingDataSource();
+
+            await ds.defects.update(1, { Name: 'x', Tags: [{ ObjectID: 0 }, { ObjectID: 'abc' }] });
+
+            expect(bodies[0].defect).to.deep.equal({ Name: 'x' });
+        });
+
+        it('refuses a collection LazyLink or an empty one, which could not be written', () => {
+            const { ds } = recordingDataSource();
+            const source = new Defect(
+                { ObjectID: 2, _ref: '/defect/2', Tags: { _ref: '/defect/2/Tags', Count: 2 } },
+                { dataSource: ds }
+            );
+            const defect = loadedDefect();
+
+            expect(() => { defect.Tags = source.Tags; }).to.throw(RallyValidationError, 'collection');
+            expect(() => { defect.Owner = new LazyLink({}, ds); }).to.throw(RallyValidationError);
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('writes a loaded entity in a custom field as its reference, without its datasource', async () => {
+            const { ds, bodies } = recordingDataSource();
+            const defect = loadedDefect();
+            const user = new User({ ObjectID: 9, _ref: '/user/9', _type: 'User' }, { dataSource: ds });
+
+            defect.c_Reviewer = user;
+            defect.setCustomField('Owner', user);
+            await ds.defects.save(defect);
+
+            expect(bodies[0].defect).to.deep.equal({ Owner: { _ref: '/user/9' }, c_Reviewer: { _ref: '/user/9' } });
+            expect(JSON.stringify(bodies[0])).to.not.include('apiKey');
+        });
+
+        it('refuses to write an unsaved entity placed in a custom field', async () => {
+            const { ds, requests } = recordingDataSource();
+
+            await ds.defects.create({ Name: 'x', c_Reviewer: new User({ DisplayName: 'Nobody' }) }).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect((error as Error).message).to.include('c_Reviewer')
+            );
+            expect(requests).to.deep.equal([]);
+        });
+
+        it('keeps a loaded relation unchanged across commit()', () => {
+            const defect = loadedDefect();
+            const loader = new RelationshipLoader(createMockClient() as any) as any;
+            loader._setRelationshipValue(defect, 'Owner', new User({ ObjectID: 5, _ref: '/user/5', _type: 'User' }));
+
+            defect.commit();
+
+            expect(defect.getChanges()).to.deep.equal({});
+        });
+
+        it('refuses an unsaved entity, which has no reference to send', () => {
+            const defect = loadedDefect();
+
+            expect(() => { defect.Owner = new User({ DisplayName: 'Nobody' }); })
+                .to.throw(RallyValidationError, 'unsaved entity');
         });
     });
 });

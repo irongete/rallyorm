@@ -4,7 +4,10 @@ import {
     getEntityTypeFromRef,
     normalizeEntityType,
     isRallyRef,
+    isPositiveObjectId,
     toAbsoluteRef,
+    toCanonicalRef,
+    toComparableRef,
     stripWsapiPrefix,
     toRelativeRef
 } from '../../../src/core/ref-utils.js';
@@ -187,6 +190,61 @@ describe('ref-utils', () => {
 
         it('should return undefined for undefined input', () => {
             expect(toRelativeRef(undefined)).to.be.undefined;
+        });
+    });
+
+    describe('isPositiveObjectId', () => {
+        it('accepts positive integers as numbers or digit strings', () => {
+            for (const value of [1, 9, Number.MAX_SAFE_INTEGER, '1', '9', '123456789012']) {
+                expect(isPositiveObjectId(value), String(value)).to.equal(true);
+            }
+        });
+
+        it('rejects anything else', () => {
+            for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, '0', '007', '-1', '1.5', 'abc', '', ' 1', null, undefined, [5]]) {
+                expect(isPositiveObjectId(value), String(value)).to.equal(false);
+            }
+        });
+    });
+
+    describe('toCanonicalRef and toComparableRef', () => {
+        it('reduce every form of a ref to its relative path', () => {
+            for (const ref of [
+                '/User/5',
+                '/User/5/',
+                '/User/5?fetch=Name',
+                '/User/5#x',
+                '/User/5//',
+                ' /User/5 ',
+                '/slm/webservice/v2.0/User/5',
+                '/SLM/WEBSERVICE/V2.0/User/5',
+                'https://rally1.rallydev.com/slm/webservice/v2.0/User/5?fetch=true',
+                'https://rally1.rallydev.com/slm/webservice/v2.0//User/5',
+                'HTTPS://rally1.rallydev.com/slm/webservice/v2.0/User/5',
+                'http://localhost:3000/User/5',
+                'HTTP://localhost:3000/User/5',
+                '//rally1.rallydev.com/User/5',
+                '/User/5?return=https://x',
+                '/slm/webservice/v2.0//User//5',
+                '/slm/webservice//User/5',
+                'https://rally1.rallydev.com/ctx/slm/webservice/v2.0/User/5',
+                'ftp://example.com/User/5'
+            ]) {
+                expect(toCanonicalRef(ref), ref).to.equal('/User/5');
+                expect(toComparableRef(ref), ref).to.equal('/user/5');
+            }
+        });
+
+        it('keep collection refs and portfolio item types', () => {
+            expect(toCanonicalRef('/defect/1/Tasks/')).to.equal('/defect/1/Tasks');
+            expect(toComparableRef('/PortfolioItem/Feature/8')).to.equal('/portfolioitem/feature/8');
+        });
+
+        it('return null for values that are not refs', () => {
+            for (const value of ['ui', 'v/1', 'V/1', '/user', '/user/abc', 'tag/3', 'x/defect/1', '/defect/1abc', 'see /defect/1', 'see http://x.test/slm/webservice/v2.0/tag/701', '', 'https://', 'http://[bad/slm/webservice/v2.0/defect/1', null, undefined, 9 as any]) {
+                expect(toCanonicalRef(value), String(value)).to.equal(null);
+                expect(toComparableRef(value), String(value)).to.equal(null);
+            }
         });
     });
 });

@@ -1454,3 +1454,710 @@ describe('RallyClient', function () {
         });
     });
 });
+
+describe('RallyClient regressions', function () {
+    this.timeout(5000);
+
+    const jsonResponse = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+        new Response(JSON.stringify(body), {
+            status,
+            headers: { 'content-type': 'application/json', ...headers }
+        });
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+    // Explicit, so a RALLY_MAX_CONCURRENT_REQUESTS=1 loaded from a local .env cannot make
+    // the pages run one at a time and hide the ordering problem.
+    const queueOptions = { concurrency: 4 };
+
+    /** Serves `total` rows (ObjectID = position) and delays the page at `slowStart`. */
+    const pagedFetch = (total: number, slowStart: number) => async (url: string | URL | Request) => {
+        const params = new URL(String(url)).searchParams;
+        const start = Number(params.get('start'));
+        const size = Number(params.get('pagesize'));
+        const count = Math.max(0, Math.min(size, total - start + 1));
+        if (start === slowStart) {
+            await sleep(40);
+        }
+        return jsonResponse({
+            QueryResult: {
+                TotalResultCount: total,
+                Results: Array.from({ length: count }, (_, i) => ({ ObjectID: start + i }))
+            }
+        });
+    };
+
+    describe('pagination order', () => {
+        it('queryAll keeps server order when a later page resolves first', async () => {
+            const client = new RallyClient({ apiKey: 'k', logLevel: 'silent', queueOptions, fetch: pagedFetch(6, 3) });
+
+            const results = await client.queryAll<{ ObjectID: number }>('defect', { pagesize: 2 });
+
+            expect(results.map(r => r.ObjectID)).to.deep.equal([1, 2, 3, 4, 5, 6]);
+        });
+
+        it('never reports more progress than maxResults', async () => {
+            const progress: number[] = [];
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                queueOptions,
+                fetch: pagedFetch(10, 3),
+                onProgress: event => progress.push(event.current)
+            });
+
+            await client.queryAll('defect', { pagesize: 2, maxResults: 5 });
+
+            expect(progress.at(-1)).to.equal(5);
+            expect(Math.max(...progress)).to.equal(5);
+        });
+
+        it('queryAll with maxResults returns the first rows, not the first to arrive', async () => {
+            const client = new RallyClient({ apiKey: 'k', logLevel: 'silent', queueOptions, fetch: pagedFetch(10, 3) });
+
+            const results = await client.queryAll<{ ObjectID: number }>('defect', { pagesize: 2, maxResults: 5 });
+
+            expect(results.map(r => r.ObjectID)).to.deep.equal([1, 2, 3, 4, 5]);
+        });
+
+        it('queryCollectionAll keeps server order when a later page resolves first', async () => {
+            const client = new RallyClient({ apiKey: 'k', logLevel: 'silent', queueOptions, fetch: pagedFetch(6, 3) });
+
+            const results = await client.queryCollectionAll<{ ObjectID: number }>('/defect/1/Tasks', { pagesize: 2 });
+
+            expect(results.map(r => r.ObjectID)).to.deep.equal([1, 2, 3, 4, 5, 6]);
+        });
+
+        it('still reports progress for every page', async () => {
+            const progress: number[] = [];
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                queueOptions,
+                fetch: pagedFetch(6, 3),
+                onProgress: event => progress.push(event.current)
+            });
+
+            await client.queryAll('defect', { pagesize: 2 });
+
+            expect(progress).to.have.length(3);
+            expect(progress.at(-1)).to.equal(6);
+            expect(Math.max(...progress)).to.equal(6);
+            expect(progress).to.deep.equal([...progress].sort((a, b) => a - b));
+        });
+    });
+
+    describe('write retries', () => {
+        const countingClient = (respond: (call: number) => Response | Promise<Response>, options: Record<string, unknown> = {}) => {
+            const state = { calls: 0 };
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowCreate: true,
+                allowUpdate: true,
+                allowDelete: true,
+                readOnly: false,
+                retries: 2,
+                retryDelayMs: 100,
+                fetch: async () => {
+                    state.calls += 1;
+                    return respond(state.calls);
+                },
+                ...options
+            });
+            return { client, state };
+        };
+        const created = () => jsonResponse({ CreateResult: { Object: { ObjectID: 7 }, Errors: [], Warnings: [] } });
+
+        it('sends a create rejected with 400 once', async () => {
+            const { client, state } = countingClient(() => new Response('bad', { status: 400 }));
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.statusCode).to.equal(400)
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('does not repeat a create after a 5xx, which Rally may already have applied', async () => {
+            const { client, state } = countingClient(() => new Response('down', { status: 503 }));
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.statusCode).to.equal(503)
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('does not repeat a create that timed out', async () => {
+            // The fetch rejects the way an aborted request does, so the test does not wait
+            // for timeoutMs (clamped to at least 1000 ms by the client).
+            const { client, state } = countingClient(() => {
+                throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+            });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.name).to.equal('RallyTimeoutError')
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('retries a create whose connection could not be opened', async () => {
+            const { client, state } = countingClient(call => {
+                if (call === 1) {
+                    throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+                }
+                return created();
+            });
+
+            const result = await client.create<{ ObjectID: number }>('defect', { Name: 'x' });
+
+            expect(result.ObjectID).to.equal(7);
+            expect(state.calls).to.equal(2);
+        });
+
+        for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']) {
+            it(`retries a create that failed with ${code} before connecting`, async () => {
+                const { client, state } = countingClient(call => {
+                    if (call === 1) {
+                        throw new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+                    }
+                    return created();
+                });
+
+                await client.create('defect', { Name: 'x' });
+
+                expect(state.calls).to.equal(2);
+            });
+        }
+
+        it('retries a create when a custom fetch puts the connect error code on the error itself', async () => {
+            const { client, state } = countingClient(call => {
+                if (call === 1) {
+                    // node-fetch style: no "fetch" in the message, code on the error.
+                    throw Object.assign(new Error('request to https://rally failed, reason: connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+                }
+                return created();
+            });
+
+            await client.create('defect', { Name: 'x' });
+
+            expect(state.calls).to.equal(2);
+        });
+
+        it('does not repeat a create answered with invalid JSON', async () => {
+            const { client, state } = countingClient(() => new Response('<html>', { status: 200 }));
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.name).to.equal('RallyNetworkError')
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('does not send a create whose payload cannot be serialized', async () => {
+            const { client, state } = countingClient(() => created());
+            const payload: Record<string, unknown> = { Name: 'x' };
+            payload.self = payload;
+
+            await client.create('defect', payload).then(
+                () => expect.fail('create should fail'),
+                (error: unknown) => expect(error).to.be.instanceOf(TypeError)
+            );
+            expect(state.calls).to.equal(0);
+        });
+
+        const connectError = (code: string, message = `connect ${code}`) => Object.assign(new Error(message), { code });
+
+        const customFetchConnectFailures: Array<[string, () => unknown]> = [
+            ['an Error mentioning fetch with the code on itself', () => connectError('ECONNREFUSED', 'fetch to rally failed: connect ECONNREFUSED')],
+            ['an Error mentioning timeout with a connect-timeout code', () => connectError('UND_ERR_CONNECT_TIMEOUT', 'Connect timeout reached')],
+            ['a TypeError with the code on itself', () => Object.assign(new TypeError('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })],
+            ['an AggregateError whose attempts all failed before connecting', () => new TypeError('fetch failed', {
+                cause: Object.assign(new AggregateError([connectError('ENETUNREACH'), connectError('ECONNREFUSED')]), { code: 'ENETUNREACH' })
+            })]
+        ];
+        for (const [description, makeError] of customFetchConnectFailures) {
+            it(`retries a create when fetch throws ${description}`, async () => {
+                const { client, state } = countingClient(call => {
+                    if (call === 1) {
+                        throw makeError();
+                    }
+                    return created();
+                });
+
+                await client.create('defect', { Name: 'x' });
+
+                expect(state.calls).to.equal(2);
+            });
+        }
+
+        it('does not repeat a create that timed out at the socket level (ETIMEDOUT)', async () => {
+            // ETIMEDOUT can come after the request was sent, so it is not a connect-phase code.
+            const { client, state } = countingClient(() => {
+                throw new TypeError('fetch failed', { cause: connectError('ETIMEDOUT') });
+            });
+
+            await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+            expect(state.calls).to.equal(1);
+        });
+
+        it('does not treat an empty AggregateError as a connect-phase failure', async () => {
+            const { client, state } = countingClient(() => {
+                throw new TypeError('fetch failed', { cause: new AggregateError([]) });
+            });
+
+            await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+            expect(state.calls).to.equal(1);
+        });
+
+        it('follows the cause chain five levels down, and no further', async () => {
+            const nested = (levels: number) => {
+                let error: Error = connectError('ECONNREFUSED');
+                for (let level = 0; level < levels; level += 1) {
+                    error = new Error(`wrapper ${level}`, { cause: error });
+                }
+                return error;
+            };
+
+            for (const [levels, calls] of [[5, 2], [6, 1]] as const) {
+                const { client, state } = countingClient(call => {
+                    if (call === 1) {
+                        throw nested(levels);
+                    }
+                    return created();
+                });
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(state.calls, `${levels} levels`).to.equal(calls);
+            }
+        });
+
+        it('follows the cause chain from a timeout wrapper and through nested AggregateErrors', async () => {
+            const chain = (levels: number, leaf: Error) => {
+                let error = leaf;
+                for (let level = 0; level < levels; level += 1) {
+                    error = new Error(`wrapper ${level}`, { cause: error });
+                }
+                return error;
+            };
+            const nestedAggregates = (levels: number) => {
+                let error: Error = connectError('ECONNREFUSED');
+                for (let level = 0; level < levels; level += 1) {
+                    error = new AggregateError([error]);
+                }
+                return error;
+            };
+
+            for (const [makeError, calls, label] of [
+                // Five levels below the error fetch rejected with: retried only if the depth is
+                // counted from that error, not from the RallyTimeoutError wrapping it.
+                [() => Object.assign(chain(5, connectError('ECONNREFUSED')), { message: 'socket timeout' }), 2, 'timeout wrapper'],
+                [() => new TypeError('fetch failed', { cause: nestedAggregates(4) }), 2, '4 nested AggregateErrors'],
+                [() => new TypeError('fetch failed', { cause: nestedAggregates(6) }), 1, '6 nested AggregateErrors']
+            ] as const) {
+                const { client, state } = countingClient(call => {
+                    if (call === 1) {
+                        throw makeError();
+                    }
+                    return created();
+                });
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(state.calls, label).to.equal(calls);
+            }
+        });
+
+        it('does not retry a create on errors that only look like refusals', async () => {
+            for (const [makeError, errorName] of [
+                [() => Object.assign(new Error('conflict'), { statusCode: 409 }), 'Error'],
+                [() => new Error('fetch failed', { cause: null }), 'RallyNetworkError']
+            ] as const) {
+                const { client, state } = countingClient(() => { throw makeError(); });
+
+                await client.create('defect', { Name: 'x' }).then(
+                    () => expect.fail('create should fail'),
+                    (error: any) => expect(error.name).to.equal(errorName)
+                );
+
+                expect(state.calls).to.equal(1);
+            }
+        });
+
+        it('maps a fetch error mentioning a timeout to RallyTimeoutError', async () => {
+            const { client } = countingClient(() => { throw new Error('Connect timeout'); });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.name).to.equal('RallyTimeoutError')
+            );
+        });
+
+        it('sends no body and no content type on reads', async () => {
+            const seen: RequestInit[] = [];
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                fetch: async (_url: any, init?: RequestInit) => {
+                    seen.push(init ?? {});
+                    return jsonResponse({ QueryResult: { TotalResultCount: 0, Results: [] } });
+                }
+            });
+
+            await client.query('defect');
+
+            expect(seen[0].body).to.equal(undefined);
+            expect((seen[0].headers as Record<string, string>)['Content-Type']).to.equal(undefined);
+        });
+
+        it('describes a non-Error rejection carrying a connect code, and retries it', async () => {
+            const { client, state } = countingClient(call => {
+                if (call === 1) {
+                    throw { code: 'ECONNREFUSED' };
+                }
+                return created();
+            });
+            const messages: string[] = [];
+            client.setLogger({ debug() {}, info() {}, error() {}, warn: (...args: unknown[]) => messages.push(args.join(' ')) });
+
+            await client.create('defect', { Name: 'x' });
+
+            expect(state.calls).to.equal(2);
+            expect(messages.join(' | ')).to.include('Network error - ECONNREFUSED');
+        });
+
+        it('names the error code when a network error has an empty message', async () => {
+            const { client } = countingClient(() => {
+                throw Object.assign(new Error(''), { code: 'EAI_AGAIN' });
+            }, { retries: 0 });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.message).to.equal('Network error - EAI_AGAIN')
+            );
+        });
+
+        it('sends JSON bodies with a JSON content type', async () => {
+            const contentTypes: Array<string | undefined> = [];
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowCreate: true,
+                readOnly: false,
+                fetch: async (_url: any, init?: RequestInit) => {
+                    contentTypes.push((init?.headers as Record<string, string>)['Content-Type']);
+                    return created();
+                }
+            });
+
+            await client.create('defect', { Name: 'x' });
+
+            expect(contentTypes).to.deep.equal(['application/json']);
+        });
+
+        it('keeps p-retry handling for a fetch that rejects with something other than an Error', async () => {
+            const warnings: string[] = [];
+            const { client, state } = countingClient(() => {
+                throw 'boom';
+            }, { logger: { debug() {}, info() {}, error() {}, warn: (...args: unknown[]) => warnings.push(args.join(' ')) } });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.message).to.include('Non-error was thrown')
+            );
+            expect(state.calls).to.equal(1);
+            expect(warnings.filter(w => w.includes('was not retried'))).to.deep.equal([]);
+        });
+
+        it('does not repeat a create when one of several attempts reached the server', async () => {
+            const { client, state } = countingClient(() => {
+                throw new TypeError('fetch failed', {
+                    cause: Object.assign(new AggregateError([connectError('ECONNREFUSED'), connectError('ECONNRESET')]), { code: 'ECONNREFUSED' })
+                });
+            });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.name).to.equal('RallyNetworkError')
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        describe('"not retried" warning', () => {
+            const warningClient = (respond: (call: number) => Response, retries: number) => {
+                const warnings: string[] = [];
+                const { client, state } = countingClient(respond, {
+                    retries,
+                    logger: { debug() {}, info() {}, error() {}, warn: (...args: unknown[]) => warnings.push(args.join(' ')) }
+                });
+                const notRetried = () => warnings.filter(w => w.includes('was not retried'));
+                return { client, state, notRetried };
+            };
+
+            it('is logged once when a sent create fails with a 5xx', async () => {
+                const { client, notRetried } = warningClient(() => new Response('down', { status: 503 }), 2);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(notRetried()).to.have.length(1);
+            });
+
+            it('is logged with a single retry left', async () => {
+                const { client, notRetried } = warningClient(() => new Response('down', { status: 503 }), 1);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(notRetried()).to.have.length(1);
+            });
+
+            it('is not logged when retries are disabled', async () => {
+                const { client, notRetried } = warningClient(() => new Response('down', { status: 503 }), 0);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(notRetried()).to.have.length(0);
+            });
+
+            it('is not logged when the create failed before fetch was called', async () => {
+                const { client, state, notRetried } = warningClient(() => created(), 2);
+                const payload: Record<string, unknown> = { Name: 'x' };
+                payload.self = payload;
+
+                await client.create('defect', payload).catch(() => undefined);
+
+                expect(state.calls).to.equal(0);
+                expect(notRetried()).to.have.length(0);
+            });
+
+            it('is not logged when the last attempt fails, and names the type', async () => {
+                const { client, notRetried } = warningClient(call => {
+                    if (call < 3) {
+                        throw new TypeError('fetch failed', { cause: connectError('ECONNREFUSED') });
+                    }
+                    return new Response('down', { status: 500 });
+                }, 2);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+                expect(notRetried()).to.have.length(0);
+
+                const second = warningClient(() => new Response('down', { status: 500 }), 2);
+                await second.client.create('defect', { Name: 'x' }).catch(() => undefined);
+                expect(second.notRetried()).to.deep.equal([
+                    'create defect was not retried: Rally may already have applied it. Check before repeating it.'
+                ]);
+            });
+
+            it('is logged for a TypeError that p-retry counts as a network error', async () => {
+                const { client, state, notRetried } = warningClient(() => {
+                    throw new TypeError('Network request failed');
+                }, 2);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(state.calls).to.equal(1);
+                expect(notRetried()).to.have.length(1);
+            });
+
+            it('is not logged for a TypeError raised while building the request', async () => {
+                const { client, state, notRetried } = warningClient(() => {
+                    throw new TypeError('Headers.append: invalid header value');
+                }, 2);
+
+                await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+                expect(state.calls).to.equal(1);
+                expect(notRetried()).to.deep.equal([]);
+            });
+
+            it('is not logged for failures that are retried', async () => {
+                for (const failure of [
+                    () => new Response('slow down', { status: 429, headers: { 'retry-after': '0' } }),
+                    () => new Response('conflict', { status: 409 }),
+                    () => { throw new TypeError('fetch failed', { cause: connectError('ECONNREFUSED') }); }
+                ]) {
+                    const { client, notRetried } = warningClient(call => call === 1 ? failure() : created(), 2);
+
+                    await client.create('defect', { Name: 'x' });
+
+                    expect(notRetried()).to.have.length(0);
+                }
+            });
+        });
+
+        it('does not repeat a create whose connection broke after opening (UND_ERR_SOCKET)', async () => {
+            const { client, state } = countingClient(() => {
+                throw new TypeError('fetch failed', { cause: connectError('UND_ERR_SOCKET', 'other side closed') });
+            });
+
+            await client.create('defect', { Name: 'x' }).catch(() => undefined);
+
+            expect(state.calls).to.equal(1);
+        });
+
+        it('does not repeat a create whose connection was reset', async () => {
+            const { client, state } = countingClient(() => {
+                throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
+            });
+
+            await client.create('defect', { Name: 'x' }).then(
+                () => expect.fail('create should fail'),
+                (error: any) => expect(error.name).to.equal('RallyNetworkError')
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('still retries a create that Rally rate-limited with 429', async () => {
+            const { client, state } = countingClient(call => call === 1
+                ? new Response('slow down', { status: 429, headers: { 'retry-after': '0' } })
+                : created());
+
+            const result = await client.create<{ ObjectID: number }>('defect', { Name: 'x' });
+
+            expect(result.ObjectID).to.equal(7);
+            expect(state.calls).to.equal(2);
+        });
+
+        it('still retries a create that Rally refused with 409', async () => {
+            // concurrencyRetries: 0, so only the transport layer can retry it.
+            const { client, state } = countingClient(call => call === 1
+                ? new Response('conflict', { status: 409 })
+                : created(), { concurrencyRetries: 0 });
+
+            const result = await client.create<{ ObjectID: number }>('defect', { Name: 'x' });
+
+            expect(result.ObjectID).to.equal(7);
+            expect(state.calls).to.equal(2);
+        });
+
+        it('keeps retrying an HTTP 409 on update under concurrencyRetries', async () => {
+            const { client, state } = countingClient(call => call === 1
+                ? new Response('conflict', { status: 409 })
+                : jsonResponse({ OperationResult: { Object: { ObjectID: 1 }, Errors: [], Warnings: [] } }),
+            { retries: 0, concurrencyRetries: 3 });
+
+            await client.update('defect', 1, { Name: 'x' });
+
+            expect(state.calls).to.equal(2);
+        });
+
+        it('retries an update on a concurrency conflict reported in OperationResult', async () => {
+            const { client, state } = countingClient(call => jsonResponse({
+                OperationResult: call === 1
+                    ? { Errors: ['Concurrency conflict: object has been modified since being read'], Warnings: [] }
+                    : { Object: { ObjectID: 1 }, Errors: [], Warnings: [] }
+            }));
+
+            await client.update('defect', 1, { Name: 'x' });
+
+            expect(state.calls).to.equal(2);
+        });
+
+        it('sends an update rejected with 400 once and returns the original error', async () => {
+            const { client, state } = countingClient(() => new Response('bad', { status: 400 }));
+
+            await client.update('defect', 1, { Name: 'x' }).then(
+                () => expect.fail('update should fail'),
+                (error: any) => {
+                    expect(error.name).to.equal('RallyNetworkError');
+                    expect(error.statusCode).to.equal(400);
+                }
+            );
+            expect(state.calls).to.equal(1);
+        });
+
+        it('sends a valid Date as its ISO string', async () => {
+            const bodies: unknown[] = [];
+            const client = new RallyClient({
+                apiKey: 'k',
+                logLevel: 'silent',
+                allowCreate: true,
+                readOnly: false,
+                fetch: async (_url: any, init?: RequestInit) => {
+                    bodies.push(JSON.parse(String(init?.body)));
+                    return created();
+                }
+            });
+
+            await client.create('defect', { c_Due: new Date(0) });
+
+            expect(bodies).to.deep.equal([{ defect: { c_Due: '1970-01-01T00:00:00.000Z' } }]);
+        });
+
+        it('fails at once on an invalid Date, without retries or warnings', async () => {
+            const warnings: string[] = [];
+            const { client, state } = countingClient(() => created(), {
+                logger: { debug() {}, info() {}, error() {}, warn: (...args: unknown[]) => warnings.push(args.join(' ')) }
+            });
+
+            for (const operation of [
+                () => client.update('defect', 1, { TargetDate: new Date('bad') }),
+                () => client.create('defect', { TargetDate: new Date('bad') })
+            ]) {
+                await operation().catch(() => undefined);
+            }
+
+            expect(state.calls).to.equal(0);
+            expect(warnings.filter(w => /Request failed|not retried|Logical retry/.test(w))).to.deep.equal([]);
+        });
+
+        it('refuses to send an invalid Date, which JSON would turn into null', async () => {
+            const { client, state } = countingClient(() => created());
+
+            for (const [operation, path] of [
+                [() => client.create('defect', { Name: 'x', TargetDate: new Date('bad') }), 'defect.TargetDate'],
+                [() => client.update('defect', 1, { c_Log: [{ at: new Date('bad') }] }), 'defect.c_Log[0].at'],
+                [() => client.update('defect', 1, { '': { at: new Date('bad') } }), 'defect..at']
+            ] as const) {
+                await operation().then(
+                    () => expect.fail('operation should fail'),
+                    (error: any) => {
+                        expect(error.name).to.equal('RallyValidationError');
+                        expect(error.message).to.equal(`${path} is an invalid Date`);
+                    }
+                );
+            }
+            expect(state.calls).to.equal(0);
+        });
+
+        it('gives the caller the very error object the request failed with', async () => {
+            const sentinel = new Error('custom transport failure');
+            const { client } = countingClient(() => { throw sentinel; });
+
+            for (const operation of [
+                () => client.create('defect', { Name: 'x' }),
+                () => client.update('defect', 1, { Name: 'x' }),
+                () => client.delete('defect', 1)
+            ]) {
+                await operation().then(
+                    () => expect.fail('operation should fail'),
+                    (error: unknown) => expect(error).to.equal(sentinel)
+                );
+            }
+        });
+
+        it('retries a delete after a 5xx only at the transport layer', async () => {
+            const { client, state } = countingClient(() => new Response('down', { status: 503 }), { concurrencyRetries: 2 });
+
+            await client.delete('defect', 1).then(
+                () => expect.fail('delete should fail'),
+                (error: any) => expect(error.statusCode).to.equal(503)
+            );
+            expect(state.calls).to.equal(3);
+        });
+
+        it('retries an update after a 5xx only at the transport layer', async () => {
+            const { client, state } = countingClient(() => new Response('down', { status: 503 }), { concurrencyRetries: 2 });
+
+            await client.update('defect', 1, { Name: 'x' }).then(
+                () => expect.fail('update should fail'),
+                (error: any) => expect(error.statusCode).to.equal(503)
+            );
+            // retries + 1 transport attempts, not multiplied by the concurrency retries.
+            expect(state.calls).to.equal(3);
+        });
+    });
+});

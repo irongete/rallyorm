@@ -56,3 +56,91 @@ describe('RallyEntity Dirty Checking', () => {
         });
     });
 });
+
+describe('RallyEntity Date values', () => {
+    it('keeps a Date through construction, toJSON and commit', () => {
+        const date = new Date('2026-03-15T10:30:00.000Z');
+        const entity = new RallyEntity({ TargetDate: date });
+
+        expect(entity.TargetDate).to.be.instanceOf(Date);
+        expect(entity.TargetDate.getTime()).to.equal(date.getTime());
+        expect(entity.toJSON().TargetDate).to.be.instanceOf(Date);
+        expect(entity.toJSON().TargetDate.getTime()).to.equal(date.getTime());
+        entity.commit();
+        expect(entity._originalSnapshot.TargetDate).to.be.instanceOf(Date);
+        expect(entity._originalSnapshot.TargetDate.getTime()).to.equal(date.getTime());
+    });
+
+    it('treats an empty object replacing a Date as a change', () => {
+        const entity = new RallyEntity({ TargetDate: new Date(0) });
+
+        entity.TargetDate = {};
+
+        expect(entity.getChanges()).to.have.keys('TargetDate');
+    });
+
+    it('returns an entity set on a field from toJSON as the same instance', () => {
+        const user = new RallyEntity({ ObjectID: 9, _ref: '/user/9' });
+        const entity = new RallyEntity({});
+
+        entity.setCustomField('c_Reviewer', user);
+
+        expect(entity.toJSON().c_Reviewer).to.equal(user);
+    });
+
+    it('treats a Date replacing an empty object as a change', () => {
+        const entity = new RallyEntity({ TargetDate: {} });
+
+        entity.TargetDate = new Date(0);
+
+        expect(entity.getChanges()).to.have.keys('TargetDate');
+    });
+
+    it('treats a valid Date replacing an invalid one as a change', () => {
+        const entity = new RallyEntity({ TargetDate: new Date('invalid') });
+
+        entity.TargetDate = new Date('2026-03-15T00:00:00.000Z');
+
+        expect(entity.getChanges()).to.have.keys('TargetDate');
+    });
+
+    it('copies dates, so changing one in place is seen as a change', () => {
+        const date = new Date('2026-03-15T10:30:00.000Z');
+        const entity = new RallyEntity({ TargetDate: date });
+
+        date.setUTCFullYear(2030);
+        expect(entity.TargetDate.getUTCFullYear()).to.equal(2026);
+
+        entity.TargetDate.setUTCFullYear(2031);
+        expect(entity.getChanges()).to.have.keys('TargetDate');
+    });
+
+    it('detects a changed date and ignores an equal one', () => {
+        const entity = new RallyEntity({ TargetDate: new Date('2026-03-15T00:00:00.000Z') });
+
+        entity.TargetDate = new Date('2026-03-15T00:00:00.000Z');
+        expect(entity.getChanges()).to.deep.equal({});
+
+        entity.TargetDate = new Date('2026-04-01T00:00:00.000Z');
+        expect(entity.getChanges()).to.have.keys('TargetDate');
+    });
+
+    it('treats two invalid dates as unchanged', () => {
+        const entity = new RallyEntity({ TargetDate: new Date('invalid') });
+
+        entity.TargetDate = new Date('also invalid');
+
+        expect(entity.getChanges()).to.deep.equal({});
+    });
+
+    it('treats a Date replacing a string as a change', () => {
+        const entity = new RallyEntity({ TargetDate: '2026-03-15T00:00:00.000Z' });
+
+        entity.TargetDate = new Date('2026-03-15T00:00:00.000Z');
+
+        const changes = entity.getChanges();
+        expect(changes).to.have.keys('TargetDate');
+        expect(changes.TargetDate).to.be.instanceOf(Date);
+        expect(changes.TargetDate.toISOString()).to.equal('2026-03-15T00:00:00.000Z');
+    });
+});

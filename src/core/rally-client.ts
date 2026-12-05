@@ -155,6 +155,61 @@ interface IFetchMeta {
     start?: number;
     pagesize?: number;
     ref?: string;
+    /**
+     * The request is not safe to repeat (a create). It is retried only after failures that
+     * prove Rally did not apply it: a 429 or 409, or a connection that could not be opened.
+     * After a 5xx, a timeout or another network error Rally may already have applied it,
+     * so a retry could create a duplicate.
+     */
+    nonIdempotent?: boolean;
+}
+
+/**
+ * Network error codes raised before a connection to Rally exists, so no request was sent.
+ * A reset or a timeout after connecting is not listed (nor ETIMEDOUT, which can come from
+ * either phase): the request may have arrived.
+ */
+const CONNECT_PHASE_ERROR_CODES = new Set([
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'UND_ERR_CONNECT_TIMEOUT'
+]);
+
+/** TypeError messages that p-retry 4 treats as network errors (and retries). */
+const P_RETRY_NETWORK_ERROR_MESSAGES = new Set([
+    'Failed to fetch',
+    'NetworkError when attempting to fetch resource.',
+    'The Internet connection appears to be offline.',
+    'Network request failed'
+]);
+
+/**
+ * Whether an error, or an error in its `cause` chain, failed before a connection was opened.
+ * Node's fetch puts the code on `cause` (an AggregateError when several addresses were tried);
+ * other fetch implementations put it on the error itself. An AggregateError counts only when
+ * every attempt it wraps failed before connecting.
+ */
+function isConnectPhaseError(error: unknown, depth = 0): boolean {
+    if (!error || typeof error !== 'object' || depth > 5) {
+        return false;
+    }
+    const { code, cause, errors } = error as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (Array.isArray(errors) && errors.length > 0) {
+        return errors.every(inner => isConnectPhaseError(inner, depth + 1));
+    }
+    if (typeof code === 'string' && CONNECT_PHASE_ERROR_CODES.has(code)) {
+        return true;
+    }
+    return isConnectPhaseError(cause, depth + 1);
+}
+
+/** Attach the original error as `cause` of the error that replaces it. */
+function withCause<E extends Error>(error: E, cause: unknown): E {
+    Object.defineProperty(error, 'cause', { value: cause, configurable: true, writable: true });
+    return error;
 }
 
 interface IRallyOperationResult {
@@ -478,7 +533,7 @@ export class RallyClient {
     /**
      * Execute request with retry logic and queue management
      */
-    private async _requestWithRetry(taskFn: () => Promise<IRallyRawResponse>, meta: IFetchMeta = {}): Promise<IRallyRawResponse> {
+    private async _requestWithRetry(taskFn: (attemptNumber: number) => Promise<IRallyRawResponse>, meta: IFetchMeta = {}): Promise<IRallyRawResponse> {
         const result = await this.queue.add<IRallyRawResponse>(() =>
             pRetry(taskFn, {
                 retries: this.retries,
@@ -505,7 +560,7 @@ export class RallyClient {
     /**
      * Perform HTTP request with JSON handling
      */
-    private async _fetchJson(url: string, { method = 'GET', headers = {}, params, body, meta = {} }: { method?: string; headers?: Record<string, string>; params?: Record<string, unknown>; body?: unknown; meta?: IFetchMeta } = {}): Promise<IRallyRawResponse> {
+    private async _fetchJson(url: string, { method = 'GET', headers = {}, params, body, meta = {} }: { method?: string; headers?: Record<string, string>; params?: Record<string, unknown>; body?: Record<string, unknown>; meta?: IFetchMeta } = {}): Promise<IRallyRawResponse> {
         const requestUrl = new URL(url);
         const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
@@ -519,6 +574,10 @@ export class RallyClient {
                 }
             }
         });
+
+        // Serialized once, before any attempt: a body that cannot be serialized fails here
+        // without being retried or reported as possibly applied.
+        const serializedBody = body === undefined ? undefined : this._serializeBody(body);
 
         const executeRequest = async () => {
             const controller = new AbortController();
@@ -544,13 +603,9 @@ export class RallyClient {
                     }
                 }
 
-                if (body !== undefined) {
-                    if (typeof body === 'string') {
-                        requestConfig.body = body;
-                    } else {
-                        requestConfig.body = JSON.stringify(body);
-                        (requestConfig.headers as any)['Content-Type'] = 'application/json';
-                    }
+                if (serializedBody !== undefined) {
+                    requestConfig.body = serializedBody;
+                    (requestConfig.headers as any)['Content-Type'] = 'application/json';
                 }
 
                 const response = await this.fetch(requestUrl.toString(), requestConfig);
@@ -642,19 +697,87 @@ export class RallyClient {
                     throw error;
                 }
 
+                // The original error is kept as `cause`: its code tells whether the request
+                // ever left (see _isRefusedBeforeApplying).
                 if (error.name === 'AbortError' || error.message?.includes('timeout')) {
-                    throw new RallyTimeoutError(`Request timeout after ${this.timeoutMs}ms`);
+                    throw withCause(new RallyTimeoutError(`Request timeout after ${this.timeoutMs}ms`), error);
                 }
 
-                if (error.message?.includes('fetch')) {
-                    throw new RallyNetworkError(`Network error - ${error.message}`);
+                if (error.message?.includes('fetch') || isConnectPhaseError(error)) {
+                    const detail = (typeof error?.message === 'string' && error.message) || String(error?.code ?? error);
+                    throw withCause(new RallyNetworkError(`Network error - ${detail}`), error);
                 }
 
                 throw error;
             }
         };
 
-        return this._requestWithRetry(executeRequest, meta);
+        if (!meta.nonIdempotent) {
+            return this._requestWithRetry(executeRequest, meta);
+        }
+
+        const executeOnce = async (attemptNumber: number) => {
+            try {
+                return await executeRequest();
+            } catch (error: unknown) {
+                // Non-Error values and AbortErrors keep p-retry's own handling.
+                if (!(error instanceof Error) || error instanceof AbortError || this._isRefusedBeforeApplying(error)) {
+                    throw error;
+                }
+                // Only worth saying when a retry was still possible, and not for a TypeError that
+                // p-retry does not count as a network error: it would not have retried one
+                // anyway, and such an error usually comes from building the request.
+                const isBuildError = error instanceof TypeError && !P_RETRY_NETWORK_ERROR_MESSAGES.has(error.message);
+                if (attemptNumber <= this.retries && !isBuildError) {
+                    this.logger.warn(
+                        `${meta.op}${meta.type ? ` ${meta.type}` : ''} was not retried: Rally may already have applied it. ` +
+                        'Check before repeating it.'
+                    );
+                }
+                throw new AbortError(error);
+            }
+        };
+
+        return this._requestWithRetry(executeOnce, meta);
+    }
+
+    /**
+     * Serialize a JSON body. An invalid Date would become `null`, which clears the field in
+     * Rally, so it is rejected instead.
+     */
+    private _serializeBody(body: unknown): string {
+        // Path of each object being serialized, so the error can name the field in full.
+        const paths = new WeakMap<object, string>();
+        return JSON.stringify(body, function (this: Record<string, unknown>, key: string, value: unknown) {
+            const isRoot = !paths.has(this);
+            const parentPath = paths.get(this) ?? '';
+            const path = isRoot
+                ? ''
+                : Array.isArray(this) ? `${parentPath}[${key}]` : parentPath ? `${parentPath}.${key}` : key;
+            const original = this[key];
+            if (original instanceof Date && Number.isNaN(original.getTime())) {
+                throw new RallyValidationError(`${path} is an invalid Date`);
+            }
+            if (value && typeof value === 'object') {
+                paths.set(value, path);
+            }
+            return value;
+        });
+    }
+
+    /**
+     * Whether a failed request was refused by Rally without being applied, or never
+     * reached it, so even a non-idempotent request can safely be sent again.
+     */
+    private _isRefusedBeforeApplying(error: Error): boolean {
+        if (error instanceof RallyNetworkError && (error.statusCode === 429 || error.statusCode === 409)) {
+            return true;
+        }
+        // A failure fetch rejected with is wrapped, keeping the original as `cause`: look from
+        // the original, so the depth limit counts the same as when it was first classified.
+        const isWrapper = (error instanceof RallyNetworkError || error instanceof RallyTimeoutError)
+            && (error as { cause?: unknown }).cause !== undefined;
+        return isConnectPhaseError(isWrapper ? (error as { cause?: unknown }).cause : error);
     }
 
     /**
@@ -923,19 +1046,27 @@ export class RallyClient {
 
             const batch = remainingPages.slice(i, i + batchSize);
 
-            // Emit progress as each individual page resolves rather than waiting
-            // for the whole batch. This gives the progress bar a smooth update
-            // per request instead of a single jump after all concurrency slots drain.
-            await Promise.all(batch.map(async (nextStart) => {
+            // Pages run in parallel and can resolve in any order, so each page is
+            // collected by position and appended only once the whole batch is in.
+            // Appending on arrival would scramble the server's sort order and make
+            // the final slice keep the wrong rows when maxResults cuts a page.
+            // Progress is still emitted per page from a separate counter.
+            let fetchedCount = results.length;
+            const pages = await Promise.all(batch.map(async (nextStart) => {
                 const page = await fetchPage(nextStart);
-                results.push(...page);
+                fetchedCount += page.length;
                 this.emitProgress({
                     operation: context === 'Collection query' ? 'collection' : 'query',
                     entityType,
-                    current: Math.min(results.length, effective),
+                    current: Math.min(fetchedCount, effective),
                     total: effective
                 });
+                return page;
             }));
+
+            for (const page of pages) {
+                results.push(...page);
+            }
 
             if (results.length >= effective) {
                 return results.slice(0, effective);
@@ -968,6 +1099,15 @@ export class RallyClient {
      * @throws RallyPermissionError When create operations are disabled.
      * @throws RallyValidationError When `type` or `payload` are invalid.
      * @throws RallyOperationError When Rally rejects the operation.
+     * @throws RallyNetworkError When the request fails. A 5xx response is thrown without a retry.
+     * @throws RallyTimeoutError When the request times out. It is not retried, unless the
+     * connection could not be opened.
+     * @remarks A create is not idempotent, so it is retried only when Rally refused it
+     * without applying it (HTTP 429 or 409, or a concurrency conflict) or the connection
+     * could not be opened. After a 5xx, a timeout or another network error the entity may
+     * already exist: check before creating it again. An HTTP 409 is retried by both the
+     * transport and the concurrency layer, so it can be sent up to
+     * `(retries + 1) * (concurrencyRetries + 1)` times.
      */
     async create<T = unknown>(type: string, payload: any): Promise<T> {
         this._checkWritePermission('create', type);
@@ -988,7 +1128,7 @@ export class RallyClient {
             () => this._fetchJson(this._url(`${type}/create`), {
                 method: 'POST',
                 body: { [entityKey]: payload },
-                meta: { op: 'create', type }
+                meta: { op: 'create', type, nonIdempotent: true }
             })
         );
 
@@ -1010,6 +1150,10 @@ export class RallyClient {
      * @throws RallyPermissionError When update operations are disabled.
      * @throws RallyValidationError When required inputs are missing or invalid.
      * @throws RallyOperationError When Rally rejects the operation.
+     * @remarks A failed request is retried up to `retries` times (not after a 4xx other than
+     * 409 or 429). An attempt that ends in a concurrency conflict is repeated up to
+     * `concurrencyRetries` times; an HTTP 409 is retried by both, so it can be sent up to
+     * `(retries + 1) * (concurrencyRetries + 1)` times.
      */
     async update<T = unknown>(type: string, objectId: string | number, payload: any): Promise<T> {
         this._checkWritePermission('update', type);
@@ -1054,6 +1198,10 @@ export class RallyClient {
      * @throws RallyPermissionError When delete operations are disabled.
      * @throws RallyValidationError When required inputs are missing or invalid.
      * @throws RallyOperationError When Rally rejects the operation.
+     * @remarks A failed request is retried up to `retries` times (not after a 4xx other than
+     * 409 or 429). An attempt that ends in a concurrency conflict is repeated up to
+     * `concurrencyRetries` times; an HTTP 409 is retried by both, so it can be sent up to
+     * `(retries + 1) * (concurrencyRetries + 1)` times.
      */
     async delete(type: string, objectId: string | number): Promise<boolean> {
         this._checkWritePermission('delete', type);
@@ -1232,7 +1380,20 @@ export class RallyClient {
      */
     private async _performWithConcurrencyRetry(label: string, fn: () => Promise<IRallyRawResponse>): Promise<IRallyRawResponse> {
         const attemptFn = async () => {
-            const result = await fn();
+            let result: IRallyRawResponse;
+            try {
+                result = await fn();
+            } catch (error: unknown) {
+                // Transport failures were already retried (or deliberately not) by
+                // _requestWithRetry, which also turns anything thrown that is not an Error into
+                // one. This layer retries only concurrency conflicts: an HTTP 409, which
+                // therefore gets both layers' retries as before, or the OperationResult error
+                // below. Retrying anything else here would multiply the requests sent.
+                if (error instanceof RallyNetworkError && error.statusCode === 409) {
+                    throw error;
+                }
+                throw new AbortError(error as Error);
+            }
             const { errors } = this._analyzeOperationResult(result);
             if (this._isConcurrencyConflict(errors)) {
                 this.logger.warn(`${label}: concurrency conflict detected, will retry`);

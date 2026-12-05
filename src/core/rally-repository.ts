@@ -1,12 +1,23 @@
 import { RelationshipLoader } from './relationship-loader.js';
-import { extractObjectIdFromRef, getEntityTypeFromRef, isRallyRef, normalizeEntityType, toRelativeRef } from './ref-utils.js';
+import { extractObjectIdFromRef, getEntityTypeFromRef, isPositiveObjectId, isRallyRef, normalizeEntityType, toCanonicalRef, toComparableRef, toRelativeRef } from './ref-utils.js';
 import type { RallyClient, IQueryOptions } from './rally-client.js';
 import type { RallyDataSource } from './rally-datasource.js';
-import { RallyEntity } from '../models/base-entity.js';
+import { RallyEntity, toEntityReference } from '../models/base-entity.js';
 import type { IRelationDefinition } from '../models/base-entity.js';
 import type { RallyModelClass } from '../models/registry.js';
 import { RallyValidationError, RallyOperationError } from './errors.js';
 import { joinConditions } from './query-utils.js';
+
+/** Options threaded through the write-payload normalization. */
+interface IWriteNormalization {
+    /**
+     * Resolve tags given by name, creating those that do not exist yet. When off (first pass),
+     * names are kept unresolved, written as `{ Name }`.
+     */
+    createTags: boolean;
+    /** Field path of the value being normalized, used in error messages. */
+    path: string;
+}
 
 /**
  * Repository-level query options.
@@ -309,7 +320,9 @@ export class RallyRepository<T extends RallyEntity = any> {
             throw new RallyValidationError('Entity data is required and must be an object');
         }
 
-        const cleanData = await this._prepareSaveData(entityData);
+        // An entity is written from its data, never from its internals (datasource, API key).
+        const data = entityData instanceof RallyEntity ? entityData.toJSON() : entityData;
+        const cleanData = await this._prepareSaveData(data);
 
         const result = await this.client.create(this.entityType, cleanData);
         return this._wrapEntity(result) as Persisted<T>;
@@ -1028,8 +1041,9 @@ export class RallyRepository<T extends RallyEntity = any> {
     private _normalizeRefObject(obj: any): { _ref?: string; ObjectID?: any } | null {
         if (!obj || typeof obj !== 'object') { return null; }
         if (typeof obj._ref === 'string' && obj._ref) {
-            const ref = this._toRelativeRef(obj._ref);
-            if (typeof ref === 'string' && isRallyRef(ref)) { return { _ref: ref }; }
+            // Sent in canonical form: a trailing slash or query string must not drop the ref.
+            const ref = toCanonicalRef(this._toRelativeRef(obj._ref));
+            if (ref && isRallyRef(ref)) { return { _ref: ref }; }
             return null;
         }
         if (obj.ObjectID !== undefined && obj.ObjectID !== null) {
@@ -1040,14 +1054,21 @@ export class RallyRepository<T extends RallyEntity = any> {
 
     private async _prepareSaveData(data: any): Promise<any> {
         const base = this._stripReadOnlyFields(data || {});
-        return this._normalizeWriteObject(base);
+        // The first pass reads the caller's payload once, validates it (invalid Dates, unsaved
+        // entities) and turns it into plain data, leaving tag names unresolved. Only then does
+        // the second pass, over that plain result, look up and create tags in Rally: a payload
+        // that fails this validation never leaves new tags behind, and getters or later changes
+        // to the caller's payload cannot make the two passes disagree.
+        const normalized = await this._normalizeWriteObject(base, { createTags: false, path: '' });
+        return this._normalizeWriteObject(normalized, { createTags: true, path: '' });
     }
 
-    private async _normalizeWriteObject(input: Record<string, any>): Promise<Record<string, any>> {
+    private async _normalizeWriteObject(input: Record<string, any>, ctx: IWriteNormalization): Promise<Record<string, any>> {
         const out: Record<string, any> = {};
 
         for (const [key, val] of Object.entries(input)) {
-            const normalized = await this._normalizeWriteValue(key, val);
+            const path = ctx.path ? `${ctx.path}.${key}` : key;
+            const normalized = await this._normalizeWriteValue(key, val, { ...ctx, path });
             if (normalized !== undefined) {
                 out[key] = normalized;
             }
@@ -1056,7 +1077,7 @@ export class RallyRepository<T extends RallyEntity = any> {
         return out;
     }
 
-    private async _normalizeWriteValue(key: string, val: any): Promise<any> {
+    private async _normalizeWriteValue(key: string, val: any, ctx: IWriteNormalization): Promise<any> {
         if (val === undefined) {
             return undefined;
         }
@@ -1069,44 +1090,16 @@ export class RallyRepository<T extends RallyEntity = any> {
             return val;
         }
 
+        if (val instanceof Date) {
+            return this._serializeDate(ctx.path, val);
+        }
+
         if (key.toLowerCase() === 'tags' && Array.isArray(val)) {
-            const refs = val
-                .map((tagValue: any) => {
-                    if (typeof tagValue === 'string') {
-                        return tagValue;
-                    }
+            return this._normalizeTags(val, ctx);
+        }
 
-                    if (tagValue && typeof tagValue === 'object') {
-                        if (typeof tagValue._ref === 'string') {
-                            return { _ref: this._toRelativeRef(tagValue._ref) };
-                        }
-
-                        if (tagValue.Name || tagValue.name) {
-                            return String(tagValue.Name || tagValue.name);
-                        }
-                    }
-
-                    return null;
-                })
-                .filter(Boolean);
-
-            const strings = refs.filter(item => typeof item === 'string');
-            const rawObjects = refs.filter((item): item is { _ref: string } => typeof item === 'object');
-            const seenRefs = new Set<string>();
-            const objects = rawObjects.filter(obj => {
-                const ref = obj._ref;
-                if (seenRefs.has(ref)) { return false; }
-                seenRefs.add(ref);
-                return true;
-            });
-            let processed: Array<{ _ref: string }> = objects;
-
-            if (strings.length > 0) {
-                const created = await this._processTagsArray(strings);
-                processed = [...objects, ...created];
-            }
-
-            return processed.length > 0 ? processed : undefined;
+        if (val instanceof RallyEntity) {
+            return this._entityReference(val, ctx.path);
         }
 
         if (this._isEntityRefLike(val)) {
@@ -1115,8 +1108,8 @@ export class RallyRepository<T extends RallyEntity = any> {
 
         if (Array.isArray(val)) {
             const normalizedArray: any[] = [];
-            for (const item of val) {
-                const normalizedItem = await this._normalizeArrayItem(item);
+            for (const [index, item] of val.entries()) {
+                const normalizedItem = await this._normalizeArrayItem(item, { ...ctx, path: `${ctx.path}[${index}]` });
                 if (normalizedItem !== undefined) {
                     normalizedArray.push(normalizedItem);
                 }
@@ -1124,11 +1117,104 @@ export class RallyRepository<T extends RallyEntity = any> {
             return normalizedArray;
         }
 
-        const nestedObject = await this._normalizeWriteObject(this._stripReadOnlyFields(val));
+        const nestedObject = await this._normalizeWriteObject(this._stripReadOnlyFields(val), ctx);
         return Object.keys(nestedObject).length > 0 ? nestedObject : undefined;
     }
 
-    private async _normalizeArrayItem(item: any): Promise<any> {
+    /**
+     * An entity in a payload is written as its reference. One with no reference must not be
+     * walked like plain data: that would copy its datasource, API key included, into the body.
+     */
+    private _entityReference(entity: RallyEntity, path: string): { _ref?: string; ObjectID?: any } {
+        // toEntityReference returns a valid _ref or a positive ObjectID (or throws), and
+        // _normalizeRefObject keeps either.
+        return this._normalizeRefObject(toEntityReference(entity, path)) as { _ref?: string; ObjectID?: any };
+    }
+
+    /**
+     * Normalize a `Tags` array. Each item is a tag ref (an object with a `_ref`, a saved Tag
+     * entity, or an object with only an `ObjectID`) or a tag name (a string, or an object or
+     * unsaved entity with a `Name`). The first pass keeps names unresolved, written as
+     * `{ Name }`; the second pass resolves them, creating missing tags, and sends each tag ref
+     * once.
+     */
+    private async _normalizeTags(values: any[], ctx: IWriteNormalization): Promise<Array<{ _ref: string } | { Name: string }> | undefined> {
+        const refs: string[] = [];
+        const names: string[] = [];
+
+        values.forEach((tagValue, index) => {
+            if (typeof tagValue === 'string') {
+                // A string is a tag name, as before, even one shaped like a ref: Rally may hold
+                // tags named '/tag/36'. A tag ref is given as an object with a `_ref`.
+                names.push(tagValue);
+                return;
+            }
+            if (!tagValue || typeof tagValue !== 'object') {
+                return;
+            }
+            if (tagValue instanceof RallyEntity) {
+                const isSaved = isRallyRef(toCanonicalRef(tagValue._data._ref)) || isPositiveObjectId(tagValue._data.ObjectID);
+                const name = tagValue._data.Name || tagValue._data.name;
+                if (!isSaved && name) {
+                    names.push(String(name));
+                    return;
+                }
+                const reference = this._entityReference(tagValue, `${ctx.path}[${index}]`);
+                if (reference._ref !== undefined && getEntityTypeFromRef(reference._ref) !== 'tag') {
+                    throw new RallyValidationError(`${ctx.path}[${index}] is a ref to ${reference._ref}, not to a tag`);
+                }
+                refs.push(reference._ref ?? `/tag/${reference.ObjectID}`);
+                return;
+            }
+            if (typeof tagValue._ref === 'string' && tagValue._ref) {
+                // A ref that is not one is sent as given, as before, so Rally reports it.
+                refs.push(toCanonicalRef(this._toRelativeRef(tagValue._ref)) ?? this._toRelativeRef(tagValue._ref));
+                return;
+            }
+            const name = tagValue.Name || tagValue.name;
+            if (name) {
+                names.push(String(name));
+                return;
+            }
+            if (isPositiveObjectId(tagValue.ObjectID)) {
+                refs.push(`/tag/${tagValue.ObjectID}`);
+            } else if (tagValue._ref === '') {
+                // Sent as given, as before, so Rally reports it.
+                refs.push('');
+            }
+        });
+
+        const resolved: Array<{ _ref: string } | { Name: string }> = refs.map(ref => ({ _ref: ref }));
+        if (!ctx.createTags) {
+            resolved.push(...[...new Set(names)].map(name => ({ Name: name })));
+        } else if (names.length > 0) {
+            resolved.push(...await this._processTagsArray(names));
+        }
+
+        // One entry per tag ref, whatever its form or letter case.
+        const seen = new Set<string>();
+        const unique = resolved.filter(item => {
+            const key = '_ref' in item ? `ref:${toComparableRef(item._ref) ?? item._ref}` : `name:${item.Name}`;
+            if (seen.has(key)) { return false; }
+            seen.add(key);
+            return true;
+        });
+
+        return unique.length > 0 ? unique : undefined;
+    }
+
+    /**
+     * Rally takes dates as ISO 8601 strings. A Date would otherwise be walked as a
+     * plain object, which has no own keys, and dropped from the payload.
+     */
+    private _serializeDate(path: string, value: Date): string {
+        if (Number.isNaN(value.getTime())) {
+            throw new RallyValidationError(`${path} is an invalid Date`);
+        }
+        return value.toISOString();
+    }
+
+    private async _normalizeArrayItem(item: any, ctx: IWriteNormalization): Promise<any> {
         if (item === undefined) {
             return undefined;
         }
@@ -1141,14 +1227,22 @@ export class RallyRepository<T extends RallyEntity = any> {
             return item;
         }
 
+        if (item instanceof Date) {
+            return this._serializeDate(ctx.path, item);
+        }
+
+        if (item instanceof RallyEntity) {
+            return this._entityReference(item, ctx.path);
+        }
+
         if (this._isEntityRefLike(item)) {
             return this._normalizeRefObject(item) ?? undefined;
         }
 
         if (Array.isArray(item)) {
             const nestedArray: any[] = [];
-            for (const nestedItem of item) {
-                const normalizedNestedItem = await this._normalizeArrayItem(nestedItem);
+            for (const [index, nestedItem] of item.entries()) {
+                const normalizedNestedItem = await this._normalizeArrayItem(nestedItem, { ...ctx, path: `${ctx.path}[${index}]` });
                 if (normalizedNestedItem !== undefined) {
                     nestedArray.push(normalizedNestedItem);
                 }
@@ -1156,7 +1250,7 @@ export class RallyRepository<T extends RallyEntity = any> {
             return nestedArray;
         }
 
-        const nestedObject = await this._normalizeWriteObject(this._stripReadOnlyFields(item));
+        const nestedObject = await this._normalizeWriteObject(this._stripReadOnlyFields(item), ctx);
         return Object.keys(nestedObject).length > 0 ? nestedObject : undefined;
     }
 

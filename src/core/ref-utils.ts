@@ -97,3 +97,53 @@ export function getEntityTypeFromRef(ref: string | null | undefined): string | n
     const match = r.match(/^\/([a-zA-Z0-9]+(?:\/[a-zA-Z0-9]+)*)\/\d+$/);
     return match ? normalizeEntityType(match[1]) : null;
 }
+
+/**
+ * Whether a value is a Rally ObjectID: a positive integer, as a number or a string of digits.
+ */
+export function isPositiveObjectId(value: unknown): boolean {
+    return (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        || (typeof value === 'string' && /^[1-9]\d*$/.test(value));
+}
+
+/**
+ * The canonical form of an object ref (`/type/123`) or a collection ref (`/type/123/Tasks`):
+ * relative, without host, WSAPI prefix (in any letter case), query string or trailing slash,
+ * with the letter case it was given in. `null` when the value is not such a ref, for example
+ * a tag name.
+ */
+export function toCanonicalRef(ref: string | null | undefined): string | null {
+    if (!ref || typeof ref !== 'string') { return null; }
+    let path = ref.trim();
+    if (path.startsWith('//')) {
+        // Protocol-relative URL: what follows the slashes is a host, not a type.
+        path = `http:${path}`;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) {
+        try {
+            path = new URL(path).pathname;
+        } catch {
+            return null;
+        }
+    }
+    path = path.split(/[?#]/)[0];
+    // Anything else must be a relative ref: text before it (`see /tag/5`) is not a ref.
+    if (!path.startsWith('/')) { return null; }
+    const prefix = '/slm/webservice/';
+    const prefixAt = path.toLowerCase().indexOf(prefix);
+    if (prefixAt >= 0) {
+        const afterPrefix = path.slice(prefixAt + prefix.length);
+        const versionEnd = afterPrefix.indexOf('/');
+        if (versionEnd < 0) { return null; }
+        path = afterPrefix.slice(versionEnd);
+    }
+    path = path.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+    return /^\/[a-z0-9]+(?:\/[a-z0-9]+)*\/\d+(?:\/[a-z0-9]+)?$/i.test(path) ? path : null;
+}
+
+/**
+ * {@link toCanonicalRef} in lower case, for comparing refs: Rally refs ignore letter case.
+ */
+export function toComparableRef(ref: string | null | undefined): string | null {
+    return toCanonicalRef(ref)?.toLowerCase() ?? null;
+}

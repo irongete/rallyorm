@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.2.0] - 2026-12-05
 
 ### Fixed
 
@@ -344,7 +344,7 @@ repository history.
 
 - Eliminated double serialization of entity data when `save()` is called for new (un-tracked) entities: the internal `_prepareSaveData` was previously invoked twice before the HTTP create request.
 
-[Unreleased]: https://github.com/irongete/rallyorm/compare/v2.1.0...HEAD
+[2.2.0]: https://github.com/irongete/rallyorm/releases/tag/v2.2.0
 [2.1.0]: https://github.com/irongete/rallyorm/releases/tag/v2.1.0
 [2.0.3]: https://github.com/irongete/rallyorm/releases/tag/v2.0.3
 [2.0.2]: https://github.com/irongete/rallyorm/releases/tag/v2.0.2
